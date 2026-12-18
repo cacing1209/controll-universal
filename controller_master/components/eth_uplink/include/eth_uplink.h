@@ -9,6 +9,10 @@
  * or its DHCP is lost, traffic moves to WiFi and back once Ethernet returns. The HTTP socket is
  * bound to the chosen interface, so this holds even when both sit on the same subnet.
  *
+ * The server URL lives in NVS too (set with eth_uplink_set_url, e.g. from the web page); the
+ * config value is only the default, used while nothing is saved and restored when the saved URL
+ * is erased. A change takes effect on the next exchange, without a reboot.
+ *
  * WiFi credentials live in NVS (set with eth_uplink_set_wifi, e.g. from the web page); the config
  * values are only the default used until something is saved. When no interface has an IP for
  * 15 s, a setup access point "Controller-XXXX" (192.168.4.1) comes up; it goes away once an
@@ -28,8 +32,10 @@
 extern "C" {
 #endif
 
+#define ETH_UPLINK_URL_MAX 160 /* buffer size, so 159 characters */
+
 typedef struct {
-    const char *url;         /* http:// or https:// (certificate bundle); copied */
+    const char *url;         /* http:// or https:// (certificate bundle); default, copied */
     QueueHandle_t in_queue;  /* items are link_msg_t */
     int core_id;             /* core for the EMAC rx task and the HTTP task */
     UBaseType_t task_prio;
@@ -92,7 +98,8 @@ typedef struct {
     char ap_ssid[33];
     int ap_clients;
     bool server_ok;               /* eth_uplink_server_ok() */
-    const char *server_url;
+    char server_url[ETH_UPLINK_URL_MAX];
+    bool url_default;             /* no URL saved in NVS: the compiled-in default is in use */
     UBaseType_t queued;           /* messages waiting in in_queue */
 } eth_uplink_status_t;
 
@@ -128,6 +135,13 @@ esp_err_t eth_uplink_wifi_scan(eth_uplink_ap_t *out, uint16_t *count);
  * ssid "" turns the station off. password: "" (open) or 8..63 chars.
  */
 esp_err_t eth_uplink_set_wifi(const char *ssid, const char *password);
+
+/*
+ * Saves the server URL to NVS and uses it from the next exchange on (no reboot); queued messages
+ * are kept and go to the new URL. url "" erases the saved value and restores the compiled-in
+ * default. Must be http:// or https:// and shorter than ETH_UPLINK_URL_MAX.
+ */
+esp_err_t eth_uplink_set_url(const char *url);
 
 #ifdef __cplusplus
 }

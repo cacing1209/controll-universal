@@ -2,10 +2,12 @@
 
 /*
  * Web config page on port 80 (every interface: Ethernet, WiFi station and the setup AP):
- *   GET  /            status page + WiFi network picker
- *   GET  /api/status  JSON status (eth_uplink_get_status)
- *   GET  /api/scan    JSON list of visible networks
- *   POST /api/wifi    form fields ssid, password: saved to NVS, applied without reboot
+ *   GET  /             status page, WiFi network picker, server URL, restart
+ *   GET  /api/status   JSON status (eth_uplink_get_status) + firmware version from the app descriptor
+ *   GET  /api/scan     JSON list of visible networks
+ *   POST /api/wifi     form fields ssid, password: saved to NVS, applied without reboot
+ *   POST /api/url      form field url: saved to NVS, applied without reboot; empty = firmware default
+ *   POST /api/restart  answers, then reboots the controller
  * Requires eth_uplink_start() to have run.
  */
 

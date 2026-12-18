@@ -1,5 +1,7 @@
 # Controller: SPI → Ethernet/WiFi gateway (WT32-ETH01)
 
+Versi firmware: **v0.1.0** (`version.txt`). Nilai ini masuk ke app descriptor ESP-IDF saat build dan ditampilkan di halaman web (judul dan baris **Firmware**), bersama tanggal build dan versi ESP-IDF. Untuk rilis baru: ubah `version.txt`, commit, lalu `git tag vX.Y.Z` dengan angka yang sama.
+
 Controller ini menerima pesan dari device ESP lewat SPI, lalu meneruskannya ke server sebagai HTTP POST melalui Ethernet, dengan WiFi sebagai cadangan (opsional).
 
 - **Core 0**: Ethernet (EMAC + LAN8720), WiFi, lwIP, dan task HTTP uplink.
@@ -30,7 +32,7 @@ flowchart LR
 | `link_proto` | `components/link_proto` | controller & device | Encode/decode frame, validasi nama device, CRC |
 | `spi_link_slave` | `components/spi_link_slave` | controller | SPI slave + DMA, memasukkan pesan ke queue |
 | `eth_uplink` | `components/eth_uplink` | controller | Ethernet LAN8720 + WiFi cadangan, dan pengiriman HTTP POST |
-| `web_config` | `components/web_config` | controller | Halaman web konfigurasi WiFi + status di port 80 |
+| `web_config` | `components/web_config` | controller | Halaman web konfigurasi WiFi/URL server + status + versi firmware di port 80 |
 | `spi_link_master` | `components/spi_link_master` | device | API kirim pesan ke controller |
 
 ## Wiring
@@ -67,7 +69,9 @@ Atur WiFi lewat browser, mirip Sonoff/Tasmota. Halaman: `http://<ip-controller>/
 - **Lewat LAN**: buka IP Ethernet controller (cek log `eth got ip`, atau daftar DHCP router).
 - **Tanpa jaringan sama sekali** (kabel lepas dan WiFi belum diatur/gagal) selama 15 s, controller membuka access point `Controller-XXXX` (password `CONTROLLER_AP_PASSWORD`, default `controller`). Sambungkan HP/laptop ke AP itu lalu buka `http://192.168.4.1`. AP mati lagi setelah ada uplink dan tidak ada klien yang tersambung ke AP.
 - Di halaman: lihat status (jalur aktif, IP Ethernet/WiFi, sinyal, server, isi antrian), tekan **Scan jaringan**, pilih SSID, isi password, **Simpan & connect**. Langsung dipakai tanpa reboot dan disimpan di NVS (bertahan setelah reboot/flash ulang firmware). SSID kosong = WiFi station dimatikan.
-- `CONTROLLER_WIFI_SSID`/`CONTROLLER_WIFI_PASSWORD` di menuconfig hanya nilai awal selama belum ada yang disimpan dari web. Untuk kembali ke nilai menuconfig, hapus NVS: `pio run -e wt32-eth01 -t erase` lalu upload ulang.
+- Bagian **Server**: ubah URL tujuan POST lalu **Simpan URL**. Harus `http://` atau `https://` dengan host, maks 159 karakter. Langsung dipakai tanpa reboot (koneksi lama ditutup, pesan yang masih mengantri ikut terkirim ke URL baru) dan disimpan di NVS. **Kosongkan field lalu Simpan = hapus dari NVS, kembali ke `CONTROLLER_SERVER_URL` bawaan firmware**; baris URL di tabel status diberi tanda `(bawaan)`.
+- Bagian **Perangkat**: tombol **Restart controller** (ada konfirmasi) me-reboot board; halaman reload sendiri setelah 6 s.
+- `CONTROLLER_WIFI_SSID`/`CONTROLLER_WIFI_PASSWORD`/`CONTROLLER_SERVER_URL` di menuconfig hanya nilai awal selama belum ada yang disimpan dari web. Untuk WiFi, kembali ke nilai menuconfig dengan menghapus NVS: `pio run -e wt32-eth01 -t erase` lalu upload ulang; untuk URL cukup kosongkan field di halaman web.
 
 Pemilihan jalur:
 
@@ -187,7 +191,7 @@ Perilaku pengiriman:
 
 ### HTTPS
 
-Cukup ganti `CONTROLLER_SERVER_URL` ke `https://...`; tidak perlu ubah kode.
+Cukup ganti URL ke `https://...` (lewat halaman web atau `CONTROLLER_SERVER_URL`); tidak perlu ubah kode.
 
 - Sertifikat server diverifikasi memakai certificate bundle Mozilla bawaan ESP-IDF (`CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=y`). Server dengan sertifikat dari CA publik (Let's Encrypt, dll.) langsung jalan.
 - Sertifikat **self-signed** atau CA internal tidak lolos verifikasi. Tambahkan CA tersebut lewat `menuconfig → Component config → mbedTLS → Certificate Bundle → Add custom certificates to the default bundle`.
@@ -212,7 +216,7 @@ Jalankan `pio run -e wt32-eth01 -t menuconfig`, lalu buka menu **Controller**:
 
 | Opsi | Default | Fungsi |
 |---|---|---|
-| `CONTROLLER_SERVER_URL` | `http://192.168.1.10:8080/api/messages` | Tujuan POST |
+| `CONTROLLER_SERVER_URL` | `http://192.168.1.10:8080/api/messages` | Tujuan POST bawaan, maks 159 karakter. Diganti oleh yang disimpan dari web |
 | `CONTROLLER_MSG_QUEUE_LEN` | 64 | Jumlah pesan yang bisa ditampung saat server/link down |
 | `CONTROLLER_WIFI_SSID` | kosong | SSID WiFi awal, maks 32 karakter. Diganti oleh yang disimpan dari web |
 | `CONTROLLER_WIFI_PASSWORD` | kosong | Password WiFi awal. Kosong = jaringan terbuka, selain itu 8–63 karakter |
@@ -314,9 +318,9 @@ Kedua fungsi start hanya boleh dipanggil sekali (single instance) dan mengembali
 
 Status untuk indikator: `eth_uplink_server_ok()` (komunikasi terakhir dengan server berhasil) dan `spi_link_slave_alive(timeout_ms)` (ada frame valid dalam `timeout_ms`).
 
-Untuk halaman web (dipakai `web_config`): `eth_uplink_get_status(&st)`, `eth_uplink_wifi_scan(list, &n)` (blocking ±2 s), `eth_uplink_set_wifi(ssid, password)` (simpan ke NVS + connect tanpa reboot).
+Untuk halaman web (dipakai `web_config`): `eth_uplink_get_status(&st)`, `eth_uplink_wifi_scan(list, &n)` (blocking ±2 s), `eth_uplink_set_wifi(ssid, password)` (simpan ke NVS + connect tanpa reboot), `eth_uplink_set_url(url)` (simpan ke NVS + pakai tanpa reboot; `""` = hapus, kembali ke default firmware).
 
-`web_config_start(&(web_config_config_t){.password = "...", .core_id = 0})` dipanggil setelah `eth_uplink_start`. Endpoint: `GET /`, `GET /api/status`, `GET /api/scan`, `POST /api/wifi` (form `ssid`, `password`).
+`web_config_start(&(web_config_config_t){.password = "...", .core_id = 0})` dipanggil setelah `eth_uplink_start`. Endpoint: `GET /`, `GET /api/status`, `GET /api/scan`, `POST /api/wifi` (form `ssid`, `password`), `POST /api/url` (form `url`), `POST /api/restart`. `GET /api/status` juga mengembalikan `fw` (versi dari `version.txt`), `fw_built` (tanggal + jam build), dan `idf` (versi ESP-IDF), diambil dari `esp_app_get_description()`.
 
 ### Device (ESP master)
 

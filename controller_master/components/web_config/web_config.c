@@ -5,13 +5,19 @@
 #include "esp_check.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
+#include "esp_system.h"
+#include "esp_app_desc.h"
+#include "esp_timer.h"
 #include "mbedtls/base64.h"
 #include "eth_uplink.h"
 
 static const char *TAG = "web_config";
 
 #define SCAN_MAX 24
-#define FORM_MAX 256 /* ssid (32) + password (63), each up to 3x when percent-encoded, plus keys */
+#define URL_FORM_MAX (ETH_UPLINK_URL_MAX * 3) /* every URL byte may arrive percent-encoded */
+#define FORM_MAX (URL_FORM_MAX + 64)          /* largest form: url (or ssid 32 + password 63), plus keys */
+#define URL_MAXLEN 159 /* characters the URL field accepts */
+_Static_assert(URL_MAXLEN + 1 == ETH_UPLINK_URL_MAX, "URL_MAXLEN must match the uplink buffer");
 
 static httpd_handle_t s_server;
 static char s_auth[96]; /* "Basic <base64(admin:password)>", "" = no login */
@@ -27,7 +33,7 @@ static const char PAGE[] =
     "button{background:#1f6feb;color:#fff;border:0;border-radius:4px}"
     "#nets div{padding:8px;border-bottom:1px solid #eee;cursor:pointer}#nets div:hover{background:#eef}"
     ".ok{color:#1a7f37}.bad{color:#cf222e}small{color:#666}</style></head><body>"
-    "<h1>Controller</h1>"
+    "<h1>Controller <small id=fw></small></h1>"
     "<section><h2>Status</h2><table id=st></table></section>"
     "<section><h2>WiFi</h2><button id=scan>Scan jaringan</button><div id=nets></div>"
     "<form id=f><input name=ssid id=ssid placeholder=SSID maxlength=32>"
@@ -35,6 +41,13 @@ static const char PAGE[] =
     "<button>Simpan &amp; connect</button></form><small id=msg></small>"
     "<p><small>Ethernet tetap jalur utama; WiFi dipakai saat kabel/DHCP LAN putus. "
     "SSID kosong = WiFi mati.</small></p></section>"
+    "<section><h2>Server</h2><form id=uf>"
+    "<input name=url id=url placeholder='http://host:port/path' maxlength=159>"
+    "<button>Simpan URL</button></form><small id=umsg></small>"
+    "<p><small>Harus diawali http:// atau https://. Kosongkan lalu Simpan = kembali ke URL bawaan "
+    "firmware. Pesan yang masih mengantri ikut dikirim ke URL baru.</small></p></section>"
+    "<section><h2>Perangkat</h2><button id=rb>Restart controller</button>"
+    "<small id=rmsg></small></section>"
     "<script>"
     "const $=id=>document.getElementById(id);"
     "const WS=['mati','menghubungkan...','terhubung','gagal, mencoba ulang'];"
@@ -46,8 +59,13 @@ static const char PAGE[] =
     "row('WiFi',s.wifi_ssid?s.wifi_ssid+' - '+WS[s.wifi_state]+(s.wifi_state==3?' (reason '+s.wifi_reason+')':''):'mati',"
     "s.wifi_state==2?'ok':s.wifi_state==3?'bad':'');"
     "if(s.wifi_ip)row('IP WiFi',s.wifi_ip+' ('+s.wifi_rssi+' dBm)');"
-    "row('Server',s.server_ok?'ok':'tidak terhubung',s.server_ok?'ok':'bad');row('URL',s.server_url);"
+    "row('Server',s.server_ok?'ok':'tidak terhubung',s.server_ok?'ok':'bad');"
+    "row('URL',s.server_url+(s.url_default?' (bawaan)':''));"
+    "if(s.url_default)$('url').placeholder=s.server_url;"
+    "if(!$('url').dataset.set){$('url').value=s.url_default?'':s.server_url;$('url').dataset.set=1}"
     "row('Antrian',s.queued+' pesan');if(s.ap_on)row('Setup AP',s.ap_ssid+' ('+s.ap_clients+' klien)');"
+    "row('Firmware',s.fw+' (build '+s.fw_built+', IDF '+s.idf+')');"
+    "$('fw').textContent=s.fw;"
     "}catch(e){}}"
     "$('scan').onclick=async()=>{$('scan').disabled=1;$('nets').textContent='scanning...';"
     "try{const r=await fetch('/api/scan');if(!r.ok)throw 0;const l=await r.json();$('nets').textContent='';"
@@ -59,6 +77,13 @@ static const char PAGE[] =
     "$('f').onsubmit=async e=>{e.preventDefault();$('msg').textContent='menyimpan...';"
     "const r=await fetch('/api/wifi',{method:'POST',body:new URLSearchParams(new FormData($('f')))});"
     "$('msg').textContent=r.ok?'tersimpan, menghubungkan...':'gagal: '+await r.text();status()};"
+    "$('uf').onsubmit=async e=>{e.preventDefault();$('umsg').textContent='menyimpan...';"
+    "const r=await fetch('/api/url',{method:'POST',body:new URLSearchParams(new FormData($('uf')))});"
+    "$('umsg').textContent=r.ok?'tersimpan':'gagal: '+await r.text();status()};"
+    "$('rb').onclick=async()=>{if(!confirm('Restart controller sekarang?'))return;"
+    "$('rb').disabled=1;$('rmsg').textContent='restarting...';"
+    "try{await fetch('/api/restart',{method:'POST'})}catch(e){}"
+    "setTimeout(()=>location.reload(),6000)};"
     "status();setInterval(status,2000);"
     "</script></body></html>";
 
@@ -146,10 +171,19 @@ static esp_err_t status_get(httpd_req_t *req)
     json_ip(&p, end, s.wifi_ip);
     p += sprintf(p, ",\"ap_on\":%s,\"ap_ssid\":", s.ap_on ? "true" : "false");
     json_str(&p, end, s.ap_ssid);
-    p += sprintf(p, ",\"ap_clients\":%d,\"server_ok\":%s,\"server_url\":", s.ap_clients,
-                 s.server_ok ? "true" : "false");
+    p += sprintf(p, ",\"ap_clients\":%d,\"server_ok\":%s,\"url_default\":%s,\"server_url\":", s.ap_clients,
+                 s.server_ok ? "true" : "false", s.url_default ? "true" : "false");
     json_str(&p, end, s.server_url);
-    p += snprintf(p, end - p, ",\"queued\":%u}", (unsigned)s.queued);
+    const esp_app_desc_t *app = esp_app_get_description();
+    p += snprintf(p, end - p, ",\"queued\":%u,\"fw\":", (unsigned)s.queued);
+    json_str(&p, end, app->version);
+    p += sprintf(p, ",\"fw_built\":");
+    char built[40];
+    snprintf(built, sizeof(built), "%s %s", app->date, app->time);
+    json_str(&p, end, built);
+    p += sprintf(p, ",\"idf\":");
+    json_str(&p, end, app->idf_ver);
+    *p++ = '}';
     return send_json(req, buf, p - buf);
 }
 
@@ -211,6 +245,24 @@ static bool url_decode(char *s)
     return true;
 }
 
+/* Reads the whole body into out (caller sized it to FORM_MAX + 1 and checked content_len). */
+static bool recv_form(httpd_req_t *req, char *out)
+{
+    size_t got = 0;
+    while (got < req->content_len) {
+        int r = httpd_req_recv(req, out + got, req->content_len - got);
+        if (r == HTTPD_SOCK_ERR_TIMEOUT) {
+            continue;
+        }
+        if (r <= 0) {
+            return false;
+        }
+        got += r;
+    }
+    out[got] = '\0';
+    return true;
+}
+
 static esp_err_t wifi_post(httpd_req_t *req)
 {
     if (!authorized(req)) {
@@ -220,18 +272,9 @@ static esp_err_t wifi_post(httpd_req_t *req)
     if (req->content_len > FORM_MAX) {
         return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "form too large");
     }
-    size_t got = 0;
-    while (got < req->content_len) {
-        int r = httpd_req_recv(req, body + got, req->content_len - got);
-        if (r == HTTPD_SOCK_ERR_TIMEOUT) {
-            continue;
-        }
-        if (r <= 0) {
-            return ESP_FAIL;
-        }
-        got += r;
+    if (!recv_form(req, body)) {
+        return ESP_FAIL;
     }
-    body[got] = '\0';
 
     char ssid[32 * 3 + 1] = "", pass[63 * 3 + 1] = "";
     esp_err_t e1 = httpd_query_key_value(body, "ssid", ssid, sizeof(ssid));
@@ -249,6 +292,59 @@ static esp_err_t wifi_post(httpd_req_t *req)
         return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, esp_err_to_name(err));
     }
     return httpd_resp_sendstr(req, "ok");
+}
+
+static esp_err_t url_post(httpd_req_t *req)
+{
+    if (!authorized(req)) {
+        return ESP_OK;
+    }
+    char body[FORM_MAX + 1];
+    if (req->content_len > FORM_MAX) {
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "form too large");
+    }
+    if (!recv_form(req, body)) {
+        return ESP_FAIL;
+    }
+
+    char url[URL_FORM_MAX + 1] = "";
+    esp_err_t e = httpd_query_key_value(body, "url", url, sizeof(url));
+    if ((e != ESP_OK && e != ESP_ERR_NOT_FOUND) || !url_decode(url)) {
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad form");
+    }
+    /* An empty field erases the saved URL and brings back the firmware default. */
+    esp_err_t err = eth_uplink_set_url(url);
+    if (err == ESP_ERR_INVALID_ARG) {
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
+                                   "URL harus http:// atau https:// dengan host, maks 159 karakter");
+    }
+    if (err != ESP_OK) {
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, esp_err_to_name(err));
+    }
+    return httpd_resp_sendstr(req, "ok");
+}
+
+static void restart_now(void *arg)
+{
+    ESP_LOGW(TAG, "restart requested from the web page");
+    esp_restart();
+}
+
+/* Answers first, then reboots from a timer so the browser sees the response. */
+static esp_err_t restart_post(httpd_req_t *req)
+{
+    if (!authorized(req)) {
+        return ESP_OK;
+    }
+    esp_err_t err = httpd_resp_sendstr(req, "restarting");
+    const esp_timer_create_args_t args = {.callback = restart_now, .name = "restart"};
+    esp_timer_handle_t t;
+    if (esp_timer_create(&args, &t) == ESP_OK) {
+        esp_timer_start_once(t, 500 * 1000);
+    } else {
+        esp_restart();
+    }
+    return err;
 }
 
 /* Unknown paths (/login, /index.html, ...) land on the page instead of a bare 404. */
@@ -279,6 +375,7 @@ esp_err_t web_config_start(const web_config_config_t *cfg)
     http_cfg.stack_size = 6144;    /* scan handler keeps SCAN_MAX records on the stack */
     http_cfg.max_open_sockets = 4; /* leave lwIP sockets for the uplink client */
     http_cfg.lru_purge_enable = true;
+    http_cfg.max_uri_handlers = 6;
     ESP_RETURN_ON_ERROR(httpd_start(&s_server, &http_cfg), TAG, "httpd start");
 
     const httpd_uri_t uris[] = {
@@ -286,6 +383,8 @@ esp_err_t web_config_start(const web_config_config_t *cfg)
         {.uri = "/api/status", .method = HTTP_GET, .handler = status_get},
         {.uri = "/api/scan", .method = HTTP_GET, .handler = scan_get},
         {.uri = "/api/wifi", .method = HTTP_POST, .handler = wifi_post},
+        {.uri = "/api/url", .method = HTTP_POST, .handler = url_post},
+        {.uri = "/api/restart", .method = HTTP_POST, .handler = restart_post},
     };
     for (size_t i = 0; i < sizeof(uris) / sizeof(uris[0]); i++) {
         ESP_RETURN_ON_ERROR(httpd_register_uri_handler(s_server, &uris[i]), TAG, "register %s", uris[i].uri);

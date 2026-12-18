@@ -30,7 +30,7 @@ static const char *TAG = "eth_uplink";
 #define BIT_ETH_IP     BIT0
 #define BIT_WIFI_IP    BIT1
 #define BIT_ANY_IP     (BIT_ETH_IP | BIT_WIFI_IP)
-#define BIT_NET_CHANGE BIT2 /* an interface gained/lost its IP: rebind the HTTP client */
+#define BIT_NET_CHANGE BIT2 /* interface gained/lost its IP, or the URL changed: reopen the client */
 #define BIT_STA_DOWN   BIT3 /* station reported a disconnect */
 /* Below Ethernet (50) so the default route (and its DNS) is Ethernet whenever it has an IP. */
 #define WIFI_ROUTE_PRIO 20
@@ -50,6 +50,11 @@ static volatile bool s_server_ok; /* last exchange with the server succeeded */
 static esp_netif_t *s_eth_netif, *s_sta_netif;
 static volatile bool s_eth_link;
 
+/* Server URL. s_url changes only in eth_uplink_set_url, under s_api_lock; s_url_def is the
+ * compiled-in default the saved value falls back to when it is erased. */
+static char s_url[ETH_UPLINK_URL_MAX], s_url_def[ETH_UPLINK_URL_MAX];
+static volatile bool s_url_is_default;
+
 /* Station. s_ssid/s_pass change only in eth_uplink_set_wifi, under s_api_lock. */
 static SemaphoreHandle_t s_api_lock;
 static char s_ssid[33], s_pass[64];
@@ -68,6 +73,19 @@ static bool password_valid(const char *pw)
 {
     size_t n = pw ? strlen(pw) : 0;
     return n == 0 || (n >= 8 && n <= 63);
+}
+
+/* Only what esp_http_client can reach: the scheme it is built for, and a host behind it. */
+static bool url_valid(const char *url)
+{
+    size_t n = url ? strlen(url) : 0;
+    if (n == 0 || n >= ETH_UPLINK_URL_MAX) {
+        return false;
+    }
+    const char *host = strncmp(url, "http://", 7) == 0    ? url + 7
+                       : strncmp(url, "https://", 8) == 0 ? url + 8
+                                                          : NULL;
+    return host && *host && *host != '/';
 }
 
 static void ip_lost(EventBits_t bit)
@@ -344,6 +362,24 @@ static void load_wifi_credentials(void)
     strcpy(s_pass, s_cfg.wifi_password ? s_cfg.wifi_password : "");
 }
 
+/* A saved URL wins over the config default; no saved key means the default is in use. */
+static void load_server_url(void)
+{
+    nvs_handle_t h;
+    if (nvs_open(NVS_NS, NVS_READONLY, &h) == ESP_OK) {
+        size_t n = sizeof(s_url);
+        bool found = nvs_get_str(h, "url", s_url, &n) == ESP_OK && url_valid(s_url);
+        nvs_close(h);
+        if (found) {
+            s_url_is_default = false;
+            ESP_LOGI(TAG, "server url from nvs: %s", s_url);
+            return;
+        }
+    }
+    strcpy(s_url, s_url_def);
+    s_url_is_default = true;
+}
+
 /* Station (backup uplink, DHCP, lower route priority) plus the on-demand setup AP. */
 static esp_err_t wifi_start(void)
 {
@@ -434,9 +470,13 @@ static void probe_server(esp_http_client_handle_t http)
 static esp_http_client_handle_t http_open(eth_uplink_iface_t iface)
 {
     struct ifreq ifr = {0};
+    char url[ETH_UPLINK_URL_MAX];
     esp_netif_get_netif_impl_name(iface == ETH_UPLINK_IF_ETH ? s_eth_netif : s_sta_netif, ifr.ifr_name);
+    xSemaphoreTake(s_api_lock, portMAX_DELAY);
+    strcpy(url, s_url);
+    xSemaphoreGive(s_api_lock);
     esp_http_client_config_t http_cfg = {
-        .url = s_cfg.url,
+        .url = url, /* parsed and copied by esp_http_client_init */
         .method = HTTP_METHOD_POST,
         .timeout_ms = s_cfg.http_timeout_ms,
         .keep_alive_enable = true,
@@ -446,7 +486,8 @@ static esp_http_client_handle_t http_open(eth_uplink_iface_t iface)
     esp_http_client_handle_t http = esp_http_client_init(&http_cfg);
     if (http) {
         esp_http_client_set_header(http, "Content-Type", "application/json");
-        ESP_LOGI(TAG, "server traffic via %s (%s)", iface == ETH_UPLINK_IF_ETH ? "ethernet" : "wifi", ifr.ifr_name);
+        ESP_LOGI(TAG, "server traffic via %s (%s) to %s", iface == ETH_UPLINK_IF_ETH ? "ethernet" : "wifi",
+                 ifr.ifr_name, url);
     }
     return http;
 }
@@ -520,7 +561,7 @@ esp_err_t eth_uplink_get_status(eth_uplink_status_t *out)
         .ap_on = s_ap_on,
         .ap_clients = s_ap_clients,
         .server_ok = s_server_ok,
-        .server_url = s_cfg.url,
+        .url_default = s_url_is_default,
         .queued = uxQueueMessagesWaiting(s_cfg.in_queue),
     };
     wifi_ap_record_t ap;
@@ -530,6 +571,7 @@ esp_err_t eth_uplink_get_status(eth_uplink_status_t *out)
     strcpy(out->ap_ssid, s_ap_ssid);
     xSemaphoreTake(s_api_lock, portMAX_DELAY);
     strcpy(out->wifi_ssid, s_ssid);
+    strcpy(out->server_url, s_url);
     xSemaphoreGive(s_api_lock);
     return ESP_OK;
 }
@@ -616,9 +658,40 @@ esp_err_t eth_uplink_set_wifi(const char *ssid, const char *password)
     return err;
 }
 
+esp_err_t eth_uplink_set_url(const char *url)
+{
+    bool to_default = url && url[0] == '\0';
+    ESP_RETURN_ON_FALSE(to_default || url_valid(url), ESP_ERR_INVALID_ARG, TAG,
+                        "url must be http:// or https:// with a host, under %d chars", ETH_UPLINK_URL_MAX);
+    ESP_RETURN_ON_FALSE(s_task, ESP_ERR_INVALID_STATE, TAG, "not started");
+    nvs_handle_t h;
+    ESP_RETURN_ON_ERROR(nvs_open(NVS_NS, NVS_READWRITE, &h), TAG, "nvs open");
+    esp_err_t err = to_default ? nvs_erase_key(h, "url") : nvs_set_str(h, "url", url);
+    if (err == ESP_ERR_NVS_NOT_FOUND) {
+        err = ESP_OK; /* erasing what was never saved: already the default */
+    }
+    if (err == ESP_OK) {
+        err = nvs_commit(h);
+    }
+    nvs_close(h);
+    ESP_RETURN_ON_ERROR(err, TAG, "nvs save");
+
+    xSemaphoreTake(s_api_lock, portMAX_DELAY);
+    strcpy(s_url, to_default ? s_url_def : url);
+    s_url_is_default = to_default;
+    xSemaphoreGive(s_api_lock);
+    /* Drop the client bound to the old URL; the queue keeps every unsent message. */
+    xEventGroupSetBits(s_events, BIT_NET_CHANGE);
+    s_server_ok = false;
+    ESP_LOGI(TAG, "server url set to %s%s", s_url, to_default ? " (default)" : "");
+    return ESP_OK;
+}
+
 esp_err_t eth_uplink_start(const eth_uplink_config_t *cfg)
 {
-    ESP_RETURN_ON_FALSE(cfg && cfg->url && cfg->in_queue, ESP_ERR_INVALID_ARG, TAG, "url/in_queue required");
+    ESP_RETURN_ON_FALSE(cfg && cfg->in_queue, ESP_ERR_INVALID_ARG, TAG, "in_queue required");
+    ESP_RETURN_ON_FALSE(url_valid(cfg->url), ESP_ERR_INVALID_ARG, TAG,
+                        "url must be http:// or https:// with a host, under %d chars", ETH_UPLINK_URL_MAX);
     ESP_RETURN_ON_FALSE(!cfg->wifi_ssid || strlen(cfg->wifi_ssid) < sizeof(s_ssid), ESP_ERR_INVALID_ARG, TAG,
                         "wifi ssid max 32 chars");
     ESP_RETURN_ON_FALSE(password_valid(cfg->wifi_password) && password_valid(cfg->ap_password), ESP_ERR_INVALID_ARG,
@@ -628,11 +701,12 @@ esp_err_t eth_uplink_start(const eth_uplink_config_t *cfg)
     ESP_RETURN_ON_FALSE(s_task == NULL, ESP_ERR_INVALID_STATE, TAG, "already started");
 
     s_cfg = *cfg;
-    s_cfg.url = strdup(cfg->url);
+    s_cfg.url = NULL; /* the live URL is s_url; the default is kept in s_url_def */
+    strcpy(s_url_def, cfg->url);
     strcpy(s_ap_pass, cfg->ap_password ? cfg->ap_password : "");
     s_events = xEventGroupCreate();
     s_api_lock = xSemaphoreCreateMutex();
-    ESP_RETURN_ON_FALSE(s_cfg.url && s_events && s_api_lock, ESP_ERR_NO_MEM, TAG, "no mem");
+    ESP_RETURN_ON_FALSE(s_events && s_api_lock, ESP_ERR_NO_MEM, TAG, "no mem");
 
     /* NVS holds the saved WiFi network and the radio calibration data. */
     esp_err_t err = nvs_flash_init();
@@ -641,6 +715,7 @@ esp_err_t eth_uplink_start(const eth_uplink_config_t *cfg)
         err = nvs_flash_init();
     }
     ESP_RETURN_ON_ERROR(err, TAG, "nvs init");
+    load_server_url();
     ESP_RETURN_ON_ERROR(esp_netif_init(), TAG, "netif init");
     err = esp_event_loop_create_default();
     ESP_RETURN_ON_FALSE(err == ESP_OK || err == ESP_ERR_INVALID_STATE, err, TAG, "event loop");
@@ -650,7 +725,7 @@ esp_err_t eth_uplink_start(const eth_uplink_config_t *cfg)
     ESP_RETURN_ON_FALSE(xTaskCreatePinnedToCore(uplink_task, "eth_uplink", cfg->task_stack, NULL, cfg->task_prio,
                                                 &s_task, cfg->core_id) == pdPASS,
                         ESP_ERR_NO_MEM, TAG, "task create");
-    ESP_LOGI(TAG, "forwarding to %s on core %d, wifi \"%s\"", s_cfg.url, cfg->core_id,
-             s_ssid[0] ? s_ssid : "(none)");
+    ESP_LOGI(TAG, "forwarding to %s%s on core %d, wifi \"%s\"", s_url, s_url_is_default ? " (default)" : "",
+             cfg->core_id, s_ssid[0] ? s_ssid : "(none)");
     return ESP_OK;
 }
