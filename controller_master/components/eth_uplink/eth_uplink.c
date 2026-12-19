@@ -49,6 +49,7 @@ static TaskHandle_t s_task;
 static volatile bool s_server_ok; /* last exchange with the server succeeded */
 static esp_netif_t *s_eth_netif, *s_sta_netif;
 static volatile bool s_eth_link;
+static esp_eth_handle_t s_eth_handle;
 
 /* Server URL. s_url changes only in eth_uplink_set_url, under s_api_lock; s_url_def is the
  * compiled-in default the saved value falls back to when it is erased. */
@@ -206,10 +207,24 @@ static void supervisor_cb(void *arg)
 static void on_eth_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
     switch (id) {
-    case ETHERNET_EVENT_CONNECTED:
-        ESP_LOGI(TAG, "eth link up");
+    case ETHERNET_EVENT_CONNECTED: {
+        /*
+         * Half duplex on a switch port that runs full duplex collides on every simultaneous
+         * transmission: broadcasts (ARP, DHCP) still get through while unicast replies are lost,
+         * which looks like a dead web server on a board whose uplink still works now and then.
+         */
+        eth_speed_t speed = ETH_SPEED_10M;
+        eth_duplex_t duplex = ETH_DUPLEX_HALF;
+        esp_eth_ioctl(s_eth_handle, ETH_CMD_G_SPEED, &speed);
+        esp_eth_ioctl(s_eth_handle, ETH_CMD_G_DUPLEX_MODE, &duplex);
+        ESP_LOGI(TAG, "eth link up: %s Mbps %s duplex", speed == ETH_SPEED_100M ? "100" : "10",
+                 duplex == ETH_DUPLEX_FULL ? "full" : "half");
+        if (duplex != ETH_DUPLEX_FULL) {
+            ESP_LOGW(TAG, "half duplex: unicast replies will be lost; check the cable and the switch port");
+        }
         s_eth_link = true;
         break;
+    }
     case ETHERNET_EVENT_DISCONNECTED:
         ESP_LOGW(TAG, "eth link down");
         s_eth_link = false;
@@ -332,6 +347,7 @@ static esp_err_t eth_driver_start(void)
         ESP_LOGE(TAG, "driver install: %s", esp_err_to_name(err));
         return err;
     }
+    s_eth_handle = eth; /* ETHERNET_EVENT_CONNECTED reads the negotiated speed/duplex from it */
 
     esp_netif_config_t netif_cfg = ESP_NETIF_DEFAULT_ETH();
     s_eth_netif = esp_netif_new(&netif_cfg);
