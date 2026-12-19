@@ -17,11 +17,17 @@
 #define PING_PONG 0
 #define PING_PERIOD_MS 2000
 
+/* 0 = LED dimatikan total (IO12 = MTDI, pin strapping tegangan flash; lihat revisi.txt).
+ * Kembalikan ke 1 setelah LED biru dipindah ke IO5/IO17 atau dibalik jadi active high. */
+#define LED_STATUS 0
+
 #define INTERVAL_LED_FLIPFLOP 250
 #define LED_RED_GPIO 2
 #define LED_BLUE_GPIO 12
 #define LED_ACTIVE_LOW 1
 #define SLAVE_TIMEOUT_MS 2000
+
+#if LED_STATUS
 
 static void led_write(int gpio, bool on)
 {
@@ -67,6 +73,8 @@ static esp_err_t led_start(void)
     return xTaskCreatePinnedToCore(led_task, "led", 2048, NULL, 1, NULL, 1) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM;
 }
 
+#endif /* LED_STATUS */
+
 #if PING_PONG
 static void ping_task(void *arg)
 {
@@ -99,7 +107,9 @@ void app_main(void)
     esp_log_level_set("spi_link_slave", ESP_LOG_DEBUG);
 #endif
 
+#if LED_STATUS
     ESP_ERROR_CHECK(led_start());
+#endif
 
     QueueHandle_t msgs = xQueueCreate(CONFIG_CONTROLLER_MSG_QUEUE_LEN, sizeof(link_msg_t));
     ESP_ERROR_CHECK(msgs ? ESP_OK : ESP_ERR_NO_MEM);

@@ -129,6 +129,8 @@ GPIO36/39 di ESP32 hanya bisa input, jadi LED status dipasang di pin yang bisa o
 
 Kecepatan kedip diatur dengan `#define INTERVAL_LED_FLIPFLOP` (ms per toggle) di `src/main.c`. Pin, polaritas, dan batas waktu ada di sebelahnya (`LED_RED_GPIO`, `LED_BLUE_GPIO`, `LED_ACTIVE_LOW`, `SLAVE_TIMEOUT_MS`). Dalam mode `PING_PONG` SPI tidak dijalankan, jadi LED biru selalu kedip.
 
+**Sementara dimatikan:** `#define LED_STATUS 0` di `src/main.c` membuang seluruh kode LED dari build (task `led`, `gpio_config`, log `merah`/`biru`) — IO2 dan IO12 tidak disentuh firmware sama sekali. Alasannya wiring sekarang (3V3 → LED → 330 Ω → IO12) menyuntik arus ke MTDI saat reset dan bisa menyetel VDD_SDIO ke 1.8 V sehingga flash tidak stabil. Setel balik ke `1` setelah LED biru dipindah ke IO5/IO17 atau dibalik jadi active high (IO12 → LED → 330 Ω → GND).
+
 IO2 dan IO12 adalah pin strapping. Wiring active low di atas aman. Jangan pasang pull-up ke IO12, karena IO12 HIGH saat boot membuat ESP32 gagal start (tegangan flash salah).
 
 ## Protokol SPI

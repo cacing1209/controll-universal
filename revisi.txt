@@ -1,0 +1,588 @@
+================================================================================
+REVISI: REWRITE controller_master DARI ESP-IDF KE FRAMEWORK ARDUINO
+================================================================================
+Dokumen: revisi.txt
+Tanggal: 2026-12-19
+Target : D:/operating_sys/universal-controller/controller_master
+Board  : WT32-ETH01 (ESP32 + LAN8720)
+Basis  : firmware v0.1.0, ESP-IDF 6.0.1 (yang sekarang terpasang di board)
+
+Dokumen ini adalah rencana kerja. Setiap angka API di sini sudah diverifikasi
+langsung terhadap paket yang TERPASANG di mesin ini, bukan dari ingatan:
+  C:/Users/PC/.platformio/packages/framework-arduinoespressif32
+  version 3.20017.241212  ->  Arduino core 2.0.17  ->  ESP-IDF 4.4.7
+  C:/Users/PC/.platformio/platforms/espressif32 version 7.0.1
+Kalau nanti paket ini di-update, bagian "VERIFIKASI API" wajib dicek ulang.
+
+
+================================================================================
+0. BACA INI DULU: REWRITE TIDAK MEMPERBAIKI MASALAH YANG SEKARANG
+================================================================================
+
+Hasil diagnosa 2026-12-19 pada board yang terpasang (COM12):
+
+  I (2100) eth_uplink: eth link up: 100 Mbps full duplex
+  I (3600) eth_uplink: eth got ip 93.144.178.11 gw 93.144.178.1
+  E (3420399) esp-tls: [sock=59] select() timeout      <-- berulang tiap 10 s
+  E BO: Brownout detector was triggered                <-- saat EMAC+PHY start
+
+Pengukuran dari PC di LAN yang sama:
+  93.144.178.1   (router)            0%   loss
+  93.144.178.50 / .104 / .146 / .124 0%   loss
+  93.144.178.11  (controller, eth)   100% loss (40 ping)
+  TCP connect ke port 1080           92%  gagal (3 sukses dari 40)
+
+Kesimpulan: paket hilang di lapisan fisik. Penyebab utama = suplai 3V3 ambruk
+(brownout terpicu pada CONFIG_ESP_BROWNOUT_DET_LVL=0, yaitu ambang PALING
+RENDAH ~2.43 V). Logika connect/disconnect di eth_uplink.c SUDAH BENAR.
+
+=> Perbaiki dulu hardware-nya. Kalau tidak, firmware Arduino akan menunjukkan
+   gejala yang persis sama dan kamu akan mengira rewrite-nya gagal.
+
+Urutan kerja yang benar:
+  1. Beri daya lewat pin 5V WT32-ETH01 dari adaptor >= 1 A (BUKAN dari pin 3V3
+     USB-serial). LAN8720 + ESP32 puncaknya ~400 mA.
+  2. Pindahkan LED biru dari IO12. GPIO12 = MTDI = pin strapping tegangan flash.
+     Wiring sekarang (3V3 -> LED -> 330R -> IO12) menyuntik arus ke IO12 saat
+     reset; kalau Vf LED rendah, pin terbaca HIGH -> VDD_SDIO diset 1.8 V ->
+     flash tidak stabil. Pakai IO5 / IO17, atau balik jadi IO12 -> LED -> 330R
+     -> GND (active high) supaya pin tertarik LOW saat boot.
+  3. Ganti kabel LAN / port switch, ukur ulang ping.
+  4. BARU kerjakan rewrite ini.
+
+Catatan state device: saat diagnosa, SSID WiFi backup ("server") saya kosongkan
+lewat POST /api/wifi untuk isolasi penyebab. Password lama tidak bisa dibaca
+balik dari NVS. Isi ulang lewat halaman web.
+
+
+================================================================================
+1. KENAPA REWRITE INI MAHAL (BACA SEBELUM MEMUTUSKAN)
+================================================================================
+
+Arduino core 2.0.17 memakai ESP-IDF 4.4.7. Firmware sekarang dibangun di atas
+ESP-IDF 6.0.1. Jarak dua versi mayor. Yang HILANG / BERUBAH:
+
+  API yang dipakai sekarang          Status di IDF 4.4.7 (Arduino 2.0.17)
+  ---------------------------------- ------------------------------------------
+  esp_eth_phy_new_generic()          TIDAK ADA. Ganti esp_eth_phy_new_lan87xx()
+  emac_cfg.smi_gpio.mdc_num/mdio_num TIDAK ADA. Ganti smi_mdc_gpio_num /
+                                     smi_mdio_gpio_num (field datar)
+  spi_bus_config_t.isr_cpu_id        TIDAK ADA. Hanya ada .intr_flags
+  spi_bus_dma_memory_alloc()         TIDAK ADA. Ganti heap_caps_malloc(
+                                     LINK_FRAME_SIZE, MALLOC_CAP_DMA)
+  esp_app_get_description()          TIDAK ADA. Ganti esp_ota_get_app_description()
+  esp_netif_set_default_netif()      TIDAK ADA (dicek dengan nm pada
+                                     libesp_netif.a: 0 simbol)
+  CONFIG_ESP_NETIF_SET_DNS_PER_       TIDAK ADA di sdkconfig Arduino
+  DEFAULT_NETIF
+  CONFIG_SPI_SLAVE_ISR_IN_IRAM        "is not set" di sdkconfig Arduino
+  CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_  TIDAK ADA di sdkconfig Arduino
+  CROSS_SIGNED_VERIFY
+
+Yang MASIH ADA dan aman dipakai (sudah dicek di header/arsip Arduino):
+  esp_http_client.h  -> punya .if_name (struct ifreq), .keep_alive_enable,
+                        .crt_bundle_attach   [baris 132/134/138]
+  esp_http_server.h  -> httpd_register_err_handler, lru_purge_enable, ctrl_port
+  esp_crt_bundle_attach  -> ada di libmbedtls.a (nm: "T esp_crt_bundle_attach")
+  esp_http_client_init / _perform -> ada di libesp_http_client.a
+  esp_netif_get_netif_impl_name   -> ada di libesp_netif.a
+  netif_set_default / netif_find  -> ada di liblwip.a
+  ETH_CMD_G_SPEED / ETH_CMD_G_DUPLEX_MODE -> ada di esp_eth_com.h
+  mbedTLS 2.28.7, TLS 1.2 ON, TLS 1.3 OFF, MBEDTLS_HAVE_TIME_DATE OFF
+
+Konsekuensi yang TIDAK bisa dihindari:
+
+  a) sdkconfig Arduino sudah DI-PRECOMPILE jadi .a. Tidak bisa menuconfig.
+     Semua CONFIG_* di controller_master/sdkconfig.defaults jadi TIDAK BERLAKU:
+       CONFIG_LWIP_TCPIP_TASK_AFFINITY_CPU0   -> Arduino: sudah CPU0 (kebetulan sama)
+       CONFIG_ESP_MAIN_TASK_AFFINITY_CPU0     -> Arduino: loopTask di CORE 1
+       CONFIG_ESP32_WIFI_TASK_PINNED_TO_CORE_0-> Arduino: sudah core 0 (sama)
+       CONFIG_SPI_SLAVE_ISR_IN_IRAM           -> HILANG
+       CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240    -> diatur lewat f_cpu board (240 MHz, ok)
+       CONFIG_MBEDTLS_COMPILER_OPTIMIZATION_PERF -> HILANG
+       CONFIG_MBEDTLS_ECP_FIXED_POINT_OPTIM   -> HILANG
+       CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_CROSS_SIGNED_VERIFY -> HILANG
+       CONFIG_LOG_MAXIMUM_LEVEL_DEBUG         -> diganti CORE_DEBUG_LEVEL build flag
+
+  b) Komentar di sdkconfig.defaults menulis: handshake TLS ECC di ESP32 pernah
+     >5 s dan menabrak task WDT; karena itu CPU dinaikkan ke 240 MHz +
+     MBEDTLS_COMPILER_OPTIMIZATION_PERF + ECP_FIXED_POINT_OPTIM. Di Arduino
+     dua optimasi mbedTLS itu TIDAK BISA diaktifkan (library sudah jadi .a).
+     CPU 240 MHz masih dapat dari board f_cpu. RISIKO: handshake jadi lebih
+     lambat dari sekarang. WAJIB diukur ulang (lihat bagian 7, test T6).
+
+  c) Arduino menjalankan loopTask di core 1 dengan stack 8192 dan event task
+     juga di core 1. Desain sekarang: core 0 = jaringan, core 1 = SPI. Supaya
+     pembagian itu tetap, JANGAN taruh kerja di loop(); bikin task sendiri
+     dengan xTaskCreatePinnedToCore (lihat bagian 4).
+
+  d) Partisi: sekarang pakai partitions_singleapp_large.csv (app 1.5 MB).
+     Arduino tidak punya file itu; pakai huge_app.csv (app 3 MB, sudah ada di
+     tools/partitions/huge_app.csv) atau no_ota.csv (app 2 MB). default.csv
+     (1.25 MB) KEMUNGKINAN BESAR TIDAK CUKUP untuk Eth + WiFi + TLS + httpd.
+
+Alternatif yang lebih murah kalau tujuannya cuma "biar gampang di-oprek":
+  Tetap ESP-IDF, tapi tambah komponen arduino-esp32 sebagai library IDF
+  (CONFIG_AUTOSTART_ARDUINO). Dapat API Arduino tanpa kehilangan menuconfig,
+  tanpa kehilangan optimasi mbedTLS, tanpa turun ke IDF 4.4. Kalau alasan
+  rewrite bukan "harus murni Arduino", JALUR INI LEBIH BAIK.
+
+
+================================================================================
+2. STRUKTUR PROYEK BARU
+================================================================================
+
+controller_master_arduino/
+  platformio.ini
+  partitions_huge_app.csv        (atau pakai bawaan tools/partitions/huge_app.csv)
+  src/
+    main.cpp                     <- app_main -> setup()/loop(), LED, wiring task
+    config.h                     <- pengganti Kconfig.projbuild (compile-time)
+  lib/
+    link_proto/
+      link_proto.h               <- SALIN APA ADANYA dari controller_master
+      link_proto.c               <- SALIN APA ADANYA
+    spi_link_slave/
+      spi_link_slave.h           <- port tipis
+      spi_link_slave.cpp
+    eth_uplink/
+      eth_uplink.h
+      eth_uplink.cpp             <- bagian terbesar
+    web_config/
+      web_config.h
+      web_config.cpp
+
+link_proto WAJIB disalin byte-for-byte. Wire format (LINK_MAGIC 0x4B4C,
+LINK_VERSION 2, LINK_FRAME_SIZE 256, LINK_PAYLOAD_MAX 242, CRC16 atas byte
+0..251) harus identik dengan controller_slave dan controller_slave_arduino yang
+sudah jalan. Satu byte beda = semua frame jadi BAD_CRC.
+
+
+================================================================================
+3. platformio.ini
+================================================================================
+
+[platformio]
+default_envs = wt32-eth01-arduino
+
+[env:wt32-eth01-arduino]
+platform = platformio/espressif32@7.0.1
+board = wt32-eth01
+framework = arduino
+monitor_speed = 115200
+upload_speed = 921600
+board_build.partitions = huge_app.csv
+build_flags =
+    -DCORE_DEBUG_LEVEL=4            ; 4 = DEBUG, pengganti LOG_MAXIMUM_LEVEL_DEBUG
+    -DBOARD_HAS_PSRAM=0
+lib_deps =
+    bblanchon/ArduinoJson@^7.4.2    ; HANYA kalau web_config butuh; uplink tidak
+
+Catatan:
+- board wt32-eth01 sudah mendukung framework arduino (dicek di
+  platforms/espressif32/boards/wt32-eth01.json: "frameworks":["arduino","espidf"]).
+- variant pins_arduino.h sudah mendefinisikan ETH_PHY_ADDR 1, ETH_PHY_POWER 16,
+  ETH_PHY_MDC 23, ETH_PHY_MDIO 18, ETH_PHY_TYPE ETH_PHY_LAN8720,
+  ETH_CLK_MODE ETH_CLOCK_GPIO0_IN. Sama persis dengan
+  ETH_UPLINK_WT32_ETH01_CONFIG sekarang. Jadi ETH.begin() tanpa argumen sudah
+  benar untuk board ini.
+- board f_cpu = 240000000L, dan Arduino memanggil setCpuFrequencyMhz(F_CPU/1e6)
+  di esp32-hal-misc.c:243. Jadi 240 MHz tetap dapat.
+
+
+================================================================================
+4. PEMBAGIAN TASK DAN CORE
+================================================================================
+
+Desain sekarang (IDF):
+  core 0 : EMAC rx, WiFi, lwIP, uplink HTTP, web server
+  core 1 : SPI slave ISR + rx task
+
+Di Arduino, loopTask DAN event task default di core 1
+(CONFIG_ARDUINO_RUNNING_CORE=1, CONFIG_ARDUINO_EVENT_RUNNING_CORE=1).
+lwIP tetap core 0 (CONFIG_LWIP_TCPIP_TASK_AFFINITY_CPU0=y) dan WiFi tetap core 0
+(CONFIG_ESP32_WIFI_TASK_PINNED_TO_CORE_0=y). Dua ini kebetulan sama, bagus.
+
+Rencana:
+  setup()  : panggil semua *_start(), lalu selesai.
+  loop()   : HANYA vTaskDelay(portMAX_DELAY) atau delay(1000) kosong.
+             JANGAN menaruh logika di loop(): loopTask ada di core 1, akan
+             bersaing dengan SPI.
+  task baru:
+    "eth_uplink"  xTaskCreatePinnedToCore(..., stack 8192, prio 5, core 0)
+    "spi_link_rx" xTaskCreatePinnedToCore(..., stack 4096, prio 10, core 1)
+    "web"         WebServer::handleClient() butuh dipanggil berkala ->
+                  bikin task sendiri di core 0, prio 3, stack 6144.
+                  (Alternatif: pakai esp_http_server dari IDF, lihat 6.3.)
+    "led"         xTaskCreatePinnedToCore(..., stack 2048, prio 1, core 1)
+
+Stack uplink TETAP 8192: handshake TLS butuh segitu. Jangan diturunkan.
+
+PERINGATAN EMAC: driver EMAC mem-pin rx task-nya ke core yang memanggil
+esp_eth_driver_install. Di Arduino, ETH.begin() dipanggil dari setup(), yaitu
+loopTask di CORE 1. Jadi EMAC rx task akan nyangkut di core 1, bareng SPI --
+kebalikan dari desain sekarang.
+Dua pilihan:
+  (A) Terima saja. SPI 8 MHz, frame 256 byte, beban ringan. Ukur dulu.
+  (B) Panggil ETH.begin() dari task yang dipin ke core 0:
+        static void eth_init_task(void*) { ETH.begin(); vTaskDelete(NULL); }
+        xTaskCreatePinnedToCore(eth_init_task, "ethinit", 4096, NULL, 5, NULL, 0);
+      lalu tunggu ARDUINO_EVENT_ETH_START sebelum lanjut.
+  Pilih (B) kalau test T5 (bagian 7) menunjukkan frame SPI mulai drop.
+
+
+================================================================================
+5. PEMETAAN KOMPONEN: SEKARANG -> ARDUINO
+================================================================================
+
+5.1 link_proto
+  Tidak ada perubahan. Salin link_proto.c dan include/link_proto.h ke
+  lib/link_proto/. File .c tetap .c (ada extern "C" di headernya, sudah benar).
+
+5.2 spi_link_slave
+  Yang berubah dari spi_link_slave.c sekarang:
+
+  a) #include "hal/gpio_ll.h"
+     Di Arduino path-nya beda: ada di tools/sdk/esp32/include/hal/esp32/include/
+     hal/gpio_ll.h (bukan hal/include/hal/). Lebih aman JANGAN pakai gpio_ll.
+     Ganti isi callback ISR dengan tulis register langsung:
+
+       #include "soc/gpio_struct.h"
+       static void IRAM_ATTR on_post_setup(spi_slave_transaction_t*) {
+           GPIO.out_w1ts = (1u << s_ready_gpio);      // set
+       }
+       static void IRAM_ATTR on_post_trans(spi_slave_transaction_t*) {
+           GPIO.out_w1tc = (1u << s_ready_gpio);      // clear
+       }
+     (GPIO.out_w1ts / out_w1tc ada di soc/esp32/include/soc/gpio_struct.h
+      baris 26-27. Valid untuk GPIO 0..31; READY = GPIO33 ADA DI ATAS 31!)
+
+     PENTING: READY = GPIO33 -> HARUS pakai out1_w1ts / out1_w1tc dengan
+     pergeseran (pin - 32):
+       GPIO.out1_w1ts.val = (1u << (s_ready_gpio - 32));
+       GPIO.out1_w1tc.val = (1u << (s_ready_gpio - 32));
+     Bikin helper yang memilih bank berdasarkan nomor pin, supaya kalau pin
+     diganti nanti tidak diam-diam salah bank.
+
+  b) spi_bus_config_t.isr_cpu_id TIDAK ADA di IDF 4.4.
+     Hapus. Affinity ISR mengikuti core yang memanggil spi_slave_initialize().
+     Jadi spi_link_slave_start() HARUS dipanggil dari task di core 1, atau
+     panggil dari setup() (loopTask sudah core 1 -> kebetulan benar).
+
+  c) spi_bus_dma_memory_alloc() TIDAK ADA.
+     Ganti:
+       s_rx = (uint8_t*)heap_caps_malloc(LINK_FRAME_SIZE, MALLOC_CAP_DMA);
+       s_tx = (uint8_t*)heap_caps_malloc(LINK_FRAME_SIZE, MALLOC_CAP_DMA);
+     (MALLOC_CAP_DMA ada di esp_heap_caps.h baris 25.)
+
+  d) CONFIG_SPI_SLAVE_ISR_IN_IRAM mati di Arduino.
+     ISR tetap jalan, tapi tidak IRAM-safe saat flash sibuk (mis. nvs_commit
+     dari halaman web). Efek: bisa ada frame drop saat simpan WiFi/URL.
+     Sudah ada mitigasi di protokol: master retry kalau tidak dapat OK, dan
+     seq yang sama tidak digandakan (lihat spi_link_slave.c baris 74-75).
+     Catat ini sebagai regresi yang diterima, atau turunkan clock SPI.
+
+  e) Sisanya (slave_task, logika have_last/last_ok_seq, LINK_STATUS_BUSY saat
+     queue penuh, spi_link_slave_alive) SALIN APA ADANYA. Jangan diubah;
+     controller_slave_arduino sudah bergantung pada perilaku ini.
+
+5.3 eth_uplink -> ini bagian terberat
+  Lihat bagian 6.
+
+5.4 web_config
+  Lihat bagian 6.3.
+
+5.5 main.c -> main.cpp
+  - app_main() -> setup().
+  - ESP_ERROR_CHECK tetap bisa dipakai (esp_err.h ada).
+  - LED: ganti gpio_config/gpio_set_level dengan pinMode/digitalWrite, atau
+    biarkan pakai driver/gpio.h (masih ada). Pertahankan LED_ACTIVE_LOW dan
+    logika kedip 250 ms yang sekarang; itu bahasa UI yang sudah dipakai di
+    README.
+  - PING_PONG / DEBUG_SYS: pindah ke config.h sebagai #define.
+
+
+================================================================================
+6. eth_uplink DI ARDUINO: TIGA PILIHAN, PILIH YANG B
+================================================================================
+
+Fitur yang WAJIB dipertahankan (ini kontrak yang sudah dipakai README,
+halaman web, dan scan_controller.py):
+  F1  Ethernet selalu jadi jalur utama; WiFi hanya cadangan.
+  F2  Socket HTTP diikat ke interface terpilih (bukan cuma andalkan default
+      route) -- karena Ethernet dan WiFi BISA berada di subnet yang sama.
+      Di board ini terbukti memang begitu: eth 93.144.178.11, wifi 93.144.178.8.
+  F3  Pesan dihapus dari queue HANYA setelah server balas 2xx. Urutan terjaga.
+  F4  Backoff 250 ms x2 sampai maks 10 s saat gagal.
+  F5  Probe GET tiap 5 s saat idle; status < 500 dianggap server hidup.
+  F6  URL dan kredensial WiFi tersimpan di NVS, berlaku tanpa reboot.
+  F7  Setup AP "Controller-XXXX" muncul setelah 15 s tanpa IP sama sekali,
+      mati lagi saat uplink balik dan tidak ada klien.
+  F8  Keep-alive: handshake TLS hanya saat koneksi baru.
+  F9  Reconnect WiFi dengan backoff 1 s x2 sampai maks 30 s.
+
+PILIHAN A: HTTPClient + WiFiClientSecure (Arduino murni)
+  Masalah: WiFiClientSecure membuat socket lewat ssl_client.cpp:71
+  (lwip_socket) dan TIDAK PERNAH memanggil setsockopt SO_BINDTODEVICE
+  (sudah digrep: tidak ada hasil). Jadi F2 TIDAK BISA DIPENUHI.
+  Dengan Ethernet dan WiFi di subnet yang sama, lwIP akan memilih interface
+  yang netmask-nya cocok duluan -- tidak deterministik.
+  => TOLAK. Ini regresi fungsional yang nyata di jaringan kamu.
+
+PILIHAN B (DIPILIH): tetap pakai esp_http_client dari IDF, di dalam Arduino
+  esp_http_client.h di Arduino SDK PUNYA .if_name (struct ifreq) di baris 138,
+  .keep_alive_enable di 134, .crt_bundle_attach di 132. Simbolnya ada di
+  libesp_http_client.a dan libmbedtls.a (dicek dengan nm).
+  Artinya: http_open(), post_msg(), probe_server() dari eth_uplink.c SEKARANG
+  BISA DISALIN HAMPIR APA ADANYA. Hanya include yang berubah.
+  => F2, F3, F4, F5, F8 aman.
+
+PILIHAN C: ETH/WiFi pakai kelas Arduino, HTTP pakai esp_http_client
+  Ini turunan dari B dan yang paling sedikit kodenya. Detail di 6.1.
+
+6.1 Membawa interface naik
+  Pakai kelas Arduino, jauh lebih pendek dari eth_driver_start() sekarang:
+
+    #include <ETH.h>
+    #include <WiFi.h>
+
+    ETH.begin();                  // pin sudah benar dari variant wt32-eth01
+    WiFi.mode(WIFI_STA);
+    WiFi.setSleep(false);         // pengganti esp_wifi_set_ps(WIFI_PS_NONE)
+    WiFi.begin(ssid, pass);
+
+  Event: pakai WiFi.onEvent() dengan arduino_event_id_t. Yang tersedia
+  (dicek di WiFiGeneric.h):
+    ARDUINO_EVENT_ETH_START / _CONNECTED / _DISCONNECTED / _GOT_IP / _GOT_IP6
+    ARDUINO_EVENT_WIFI_STA_CONNECTED / _DISCONNECTED / _GOT_IP / _LOST_IP
+
+  JEBAKAN 1: TIDAK ADA ARDUINO_EVENT_ETH_LOST_IP di core 2.0.17
+  (sudah digrep: hanya WIFI_STA_LOST_IP yang ada).
+  ip_lost(BIT_ETH_IP) sekarang dipicu dari IP_EVENT_ETH_LOST_IP.
+  Ganti strategi: pakai ARDUINO_EVENT_ETH_DISCONNECTED (link down) DAN
+  cek ETH.localIP() == INADDR_NONE di supervisor 1 Hz yang sudah ada.
+  Supervisor-nya sudah ada di kode sekarang (supervisor_cb), tinggal ditambah
+  tugas ini.
+
+  JEBAKAN 2: route_prio. Sekarang kode set WIFI_ROUTE_PRIO 20 supaya di bawah
+  Ethernet (50), sehingga default route + DNS ikut Ethernet.
+  Di Arduino, ETH.cpp:248 memakai ESP_NETIF_DEFAULT_ETH() apa adanya
+  (route_prio 50) dan WiFiGeneric memakai esp_netif_create_default_wifi_sta()
+  (route_prio 100). Jadi DEFAULT-NYA WIFI MENANG -- KEBALIKAN dari yang kita
+  mau.
+  esp_netif_set_default_netif() TIDAK ADA di IDF 4.4 (dicek dengan nm:
+  0 simbol di libesp_netif.a).
+  Solusi: karena F2 sudah mengikat socket ke interface lewat .if_name,
+  default route TIDAK menentukan jalur data. Yang masih terpengaruh cuma DNS.
+  Tangani DNS eksplisit:
+    esp_netif_t *eth = get_esp_interface_netif(ESP_IF_ETH);
+    esp_netif_t *sta = get_esp_interface_netif(ESP_IF_WIFI_STA);
+    esp_netif_dns_info_t dns;
+    esp_netif_get_dns_info(eth, ESP_NETIF_DNS_MAIN, &dns);   // saat eth punya IP
+    esp_netif_set_dns_info(sta, ESP_NETIF_DNS_MAIN, &dns);   // samakan
+  get_esp_interface_netif() dideklarasikan di WiFiAP.cpp:49 dan WiFiSTA.cpp:52
+  sebagai extern; deklarasikan sendiri di file kamu:
+    extern "C" esp_netif_t* get_esp_interface_netif(esp_interface_t interface);
+  (esp_interface_t + ESP_IF_ETH ada di esp_hw_support/include/esp_interface.h:20)
+
+  Alternatif lebih kasar tapi pasti: panggil netif_set_default() dari lwIP
+  langsung (simbolnya ADA di liblwip.a). Butuh netif_find() dengan nama "en1"/
+  "st1". Pakai ini hanya kalau cara DNS di atas kurang.
+
+6.2 HTTP uplink: salin, jangan tulis ulang
+  Fungsi berikut dari eth_uplink.c disalin dengan perubahan minimal:
+    post_msg()      -> tanpa perubahan
+    probe_server()  -> tanpa perubahan
+    http_open()     -> ganti cara ambil netif:
+                       esp_netif_get_netif_impl_name(
+                           iface == IF_ETH ? get_esp_interface_netif(ESP_IF_ETH)
+                                           : get_esp_interface_netif(ESP_IF_WIFI_STA),
+                           ifr.ifr_name);
+    uplink_task()   -> tanpa perubahan (event group + queue peek tetap)
+
+  Include yang dibutuhkan di Arduino:
+    #include "esp_http_client.h"
+    #include "esp_crt_bundle.h"       <- ADA di tools/sdk/esp32/include/mbedtls/
+                                         esp_crt_bundle/include/
+    #include <sys/socket.h>           <- untuk struct ifreq
+
+  Pertahankan .timeout_ms = 5000 dan probe tiap 5000 ms. Jangan diubah:
+  kadensi error 10.01 s di log sekarang adalah 5000 (connect) + 5000 (probe),
+  itu yang jadi patokan saat debugging.
+
+  TLS: crt_bundle_attach = esp_crt_bundle_attach tetap jalan (simbol ada).
+  TAPI CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_CROSS_SIGNED_VERIFY TIDAK ADA di
+  Arduino. Sekarang rantai server kamu:
+    CN=lisokomkedunglo.fyi <- Let's Encrypt YE2 <- ISRG Root YE <- ISRG Root X2
+  Root X2 DAN X1 keduanya ada di bundle Arduino (dicek: string "ISRG Root X2"
+  dan "ISRG Root X1" ada di libmbedtls.a). Jadi untuk server INI harusnya
+  lolos tanpa cross-signed verify. Tapi kalau nanti pindah ke tunnel
+  Cloudflare (trycloudflare.com) yang mengirim GTS Root R4 cross-signed oleh
+  GlobalSign Root CA yang sudah pensiun -- seperti ditulis di sdkconfig.defaults
+  -- VERIFIKASI AKAN GAGAL dan tidak ada cara memperbaikinya lewat menuconfig.
+  Mitigasi kalau itu terjadi: sematkan CA sendiri lewat .cert_pem, atau tetap
+  di ESP-IDF.
+  TLS 1.3 OFF di Arduino (hanya TLS 1.2). Server sekarang menawarkan TLS 1.3
+  tapi juga mendukung 1.2, jadi aman.
+
+6.3 web_config
+  Dua pilihan:
+  (i) WebServer (Arduino). API-nya cukup: authenticate(), requestAuthentication(),
+      onNotFound(), sendHeader(), collectHeaders() (dicek di WebServer.h
+      baris 98,99,107,122,150). Butuh handleClient() dipanggil berkala -> task
+      sendiri di core 0.
+  (ii) esp_http_server (IDF) -- SALIN web_config.c APA ADANYA.
+      Semua yang dipakai sekarang ada di Arduino SDK: httpd_register_err_handler
+      (baris 627), httpd_req_get_hdr_value_str (877), lru_purge_enable (156),
+      ctrl_port (150).
+      => PILIH INI. Nol perubahan, tidak butuh task tambahan, dan perilaku
+         port 1080 / login admin / /api/id untuk scan_controller.py tetap sama.
+
+  Satu-satunya yang wajib diganti di web_config.c:
+    esp_app_get_description()  ->  esp_ota_get_app_description()
+    (#include "esp_ota_ops.h"; deklarasinya di esp_ota_ops.h:50)
+  Ini dipakai untuk field fw / fw_built / idf di /api/status dan /api/id.
+  Jangan hilangkan field-nya: scan_controller.py membaca "fw" dan web page
+  menampilkannya.
+
+  Versi firmware: sekarang diambil dari version.txt lewat mekanisme IDF.
+  Di Arduino tidak ada. Ganti dengan -DFW_VERSION=\"v0.2.0\" di build_flags,
+  atau pakai esp_ota_get_app_description()->version (yang isinya dari
+  PROJECT_VER / default "1"). Paling jelas: build flag.
+
+6.4 Penyimpanan NVS
+  Sekarang pakai nvs_open/nvs_get_str/nvs_set_str namespace "uplink".
+  Dua pilihan:
+  (i) Preferences (Arduino): begin("uplink"), getString/putString/remove/isKey
+      (dicek di Preferences.h baris 32,36,51,55,70,71).
+  (ii) nvs_flash API langsung -- masih ada di Arduino.
+  PILIH (ii) supaya KOMPATIBEL DENGAN NVS YANG SUDAH ADA DI BOARD.
+  Preferences memakai namespace dan tipe key yang sama (nvs_set_str), jadi
+  sebenarnya kompatibel, tapi (ii) = nol risiko dan nol perubahan kode.
+  Key yang WAJIB tetap: "ssid", "pass", "url" di namespace "uplink".
+  Kalau key berubah, konfigurasi WiFi/URL yang sudah tersimpan hilang.
+
+  CATATAN: Arduino sudah memanggil nvs_flash_init() sendiri saat boot.
+  Pemanggilan ulang mengembalikan ESP_OK, aman. Tapi JANGAN panggil
+  nvs_flash_erase() seperti di eth_uplink_start() sekarang kecuali hasilnya
+  benar-benar ESP_ERR_NVS_NO_FREE_PAGES.
+
+6.5 WiFi scan
+  eth_uplink_wifi_scan() sekarang pakai esp_wifi_scan_start + dedup SSID +
+  urutan terkuat. Bisa diganti WiFi.scanNetworks() (WiFiScan.h:34) yang
+  mengembalikan SSID(i)/RSSI(i)/channel(i)/encryptionType(i).
+  Tetap pertahankan: dedup SSID, buang SSID kosong (hidden), batas SCAN_MAX 24,
+  dan pause station sebelum scan (sta_pause/sta_resume) -- driver menolak scan
+  saat station sedang mencoba connect. Logika itu sudah benar di kode sekarang.
+
+
+================================================================================
+7. RENCANA VERIFIKASI (JANGAN LEWATI SATU PUN)
+================================================================================
+
+Prasyarat: masalah daya di bagian 0 SUDAH diperbaiki, dan ping ke board
+0% loss selama 60 detik. Tanpa itu semua test di bawah tidak ada artinya.
+
+T1  Build + flash. Cek log boot:
+      "eth link up: 100 Mbps full duplex"  (kalau half duplex -> kabel/switch)
+      "eth got ip <ip> gw <gw>"
+T2  SPI: hidupkan controller_slave_arduino. LED biru controller HARUS nyala
+    terus (bukan kedip). Tekan tombol, cek server menerima
+    {"b":"u","v":1,"m":"<MAC>","t":"d"} dan GET / menunjukkan buttons[MAC].
+    Ini membuktikan link_proto tersalin benar.
+T3  Uplink: cek log "POST {...} -> 200" dan LED merah nyala terus.
+    curl GET https://controller.lisokomkedunglo.fyi/ -> pesan baru muncul di
+    "recent" dengan waktu yang cocok.
+T4  F2 (bind interface) -- INI YANG PALING PENTING:
+    Pasang WiFi dan Ethernet di subnet yang sama (kondisi board kamu sekarang:
+    eth .11, wifi .8). Jalankan tcpdump/Wireshark di mirror port, atau lebih
+    mudah: cabut kabel LAN, pastikan trafik pindah ke WiFi, colok lagi,
+    pastikan balik ke Ethernet. Log harus mencetak:
+      "server traffic via ethernet (en1) to ..."  lalu
+      "server traffic via wifi (st1) to ..."  saat kabel dicabut.
+    Kalau pesan ini tidak pernah berubah atau socket tetap lewat WiFi saat
+    kabel terpasang, PILIHAN B gagal dan rewrite harus dibatalkan.
+T5  Core/SPI: jalankan beban SPI penuh (tekan tombol cepat) sambil POST aktif.
+    Hitung frame BAD_CRC / short transfer di log selama 5 menit.
+    Bandingkan dengan firmware IDF sekarang. Kalau naik signifikan, terapkan
+    bagian 4 opsi (B): ETH.begin() dari task core 0.
+T6  TLS handshake (REGRESI YANG DIHARAPKAN):
+    Ukur waktu dari "server traffic via ..." sampai POST pertama sukses.
+    Di IDF sekarang ~2 s (dengan MBEDTLS_COMPILER_OPTIMIZATION_PERF +
+    ECP_FIXED_POINT_OPTIM). Di Arduino dua optimasi itu tidak ada.
+    Kalau > 5 s: task WDT (CONFIG_ESP_TASK_WDT_TIMEOUT_S=5 di Arduino juga)
+    bisa menggonggong. Mitigasi: pastikan uplink_task TIDAK didaftarkan ke
+    WDT, atau panggil esp_task_wdt_reset(). Catat angkanya di README.
+T7  Halaman web: buka http://<ip>:1080/ -> login admin -> Status terisi,
+    Scan jaringan jalan, Simpan WiFi jalan tanpa reboot, Simpan URL jalan,
+    Restart jalan.
+T8  scan_controller.py: "python server/scan_controller.py" HARUS tetap
+    menemukan board dan mencetak "fw ... server ok queued 0".
+    Ini menguji /api/id masih mengembalikan JSON identitas yang sama.
+T9  Setup AP: cabut kabel LAN dan matikan SSID. Setelah 15 s harus muncul
+    AP "Controller-XXXX", dan http://192.168.4.1:1080 bisa dibuka.
+T10 NVS lama: flash firmware Arduino DI ATAS NVS yang sudah ada (jangan
+    erase). SSID dan URL yang tersimpan harus terbaca. Kalau tidak, berarti
+    key/namespace salah.
+
+
+================================================================================
+8. URUTAN KERJA
+================================================================================
+
+Tahap 0  Perbaiki daya + pindah LED dari IO12. Buktikan ping 0% loss.
+         (Tanpa ini, STOP. Jangan lanjut.)
+Tahap 1  Buat controller_master_arduino/ kosong + platformio.ini + huge_app.
+         Salin link_proto apa adanya. Build kosong harus sukses.
+Tahap 2  Port spi_link_slave (perhatikan bank GPIO33 untuk READY, heap_caps
+         DMA, hapus isr_cpu_id). Test T2.
+Tahap 3  Bawa ETH + WiFi naik dengan ETH.begin()/WiFi.begin() + event handler.
+         Tangani ketiadaan ETH_LOST_IP lewat supervisor 1 Hz. Test T1.
+Tahap 4  Salin uplink_task/post_msg/probe_server/http_open dengan
+         esp_http_client. Test T3, lalu T4 (gerbang keputusan).
+Tahap 5  Salin web_config.c apa adanya, ganti esp_app_get_description ->
+         esp_ota_get_app_description, versi dari build flag. Test T7, T8.
+Tahap 6  NVS, scan WiFi, setup AP. Test T9, T10.
+Tahap 7  Ukur T5 dan T6. Catat hasilnya.
+Tahap 8  Tulis ulang README (bagian menuconfig TIDAK BERLAKU LAGI -- semua
+         konfigurasi pindah ke config.h / build_flags). Update
+         controller_slave/README.md kalau ada referensi silang.
+Tahap 9  Hapus controller_master lama HANYA setelah T1-T10 lulus semua.
+         Sebelum itu, biarkan dua-duanya ada.
+
+
+================================================================================
+9. RINGKASAN RISIKO
+================================================================================
+
+  Risiko                                   Dampak   Mitigasi
+  ---------------------------------------- -------- ----------------------------
+  Masalah daya belum beres saat rewrite    FATAL    Tahap 0 wajib lebih dulu
+  SO_BINDTODEVICE hilang (kalau pakai      TINGGI   Pakai esp_http_client
+    HTTPClient/WiFiClientSecure)                    (Pilihan B), gerbang T4
+  Handshake TLS melambat (optimasi         SEDANG   Ukur di T6; CPU tetap 240 MHz
+    mbedTLS hilang)
+  Cross-signed CA tidak terverifikasi      SEDANG   Hanya masalah kalau pindah
+                                                    ke Cloudflare tunnel; pin CA
+  SPI ISR tidak di IRAM                    SEDANG   Protokol sudah punya retry;
+                                                    ukur di T5
+  EMAC rx task nyangkut di core 1          SEDANG   Bagian 4 opsi (B)
+  route_prio WiFi > Ethernet               RENDAH   .if_name menentukan jalur;
+                                                    DNS disamakan manual
+  Kehilangan menuconfig                    RENDAH   Pindah ke config.h
+  App tidak muat di partisi default        RENDAH   huge_app.csv (3 MB)
+
+
+================================================================================
+10. REKOMENDASI
+================================================================================
+
+Kalau alasan rewrite adalah "Arduino lebih gampang dioprek / lebih banyak
+library": pakai arduino-esp32 SEBAGAI KOMPONEN di dalam proyek ESP-IDF yang
+sekarang (CONFIG_AUTOSTART_ARDUINO). Dapat semua API Arduino, TETAP punya
+menuconfig, TETAP punya optimasi mbedTLS, TETAP di IDF 6.0.1, dan TIDAK ADA
+satupun risiko di tabel bagian 9 kecuali yang terakhir.
+
+Kalau memang harus murni framework = arduino: ikuti Pilihan B. Jangan Pilihan A.
+
+Dan apa pun yang dipilih: Tahap 0 dulu. Masalah board sekarang 100% hardware.

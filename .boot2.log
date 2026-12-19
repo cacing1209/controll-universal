@@ -1,0 +1,26 @@
+E (439399) esp-tls: [sock=57] select() timeout
+E (439399) esp-tls: Failed to open new connection
+E (439399) transport_base: Failed to open a new connection
+E (439399) HTTP_CLIENT: Connection failed, sock < 0
+E (449409) esp-tls: [sock=57] select() timeout
+E (449409) esp-tls: Failed to open new connection
+E (449409) transport_base: Failed to open a new connection
+E (449409) HTTP_CLIENT: Connection failed, sock < 0
+E (459419) esp-tls: [sock=57] select() timeout
+E (459419) esp-tls: Failed to open new connection
+E (459419) transport_base: Failed to open a new connection
+E (459419) HTTP_CLIENT: Connection failed, sock < 0
+I (466269) eth_uplink: server reachable (HTTP 405)
+I (466299) led: merah nyala (server ok)
+W (476279) HTTP_CLIENT: Connection timed out before data was ready!
+W (476279) eth_uplink: server unreachable: ESP_ERR_HTTP_EAGAIN, HTTP 0
+I (476299) led: merah kedip (server putus)
+E (486289) esp-tls: [sock=57] select() timeout
+E (486289) esp-tls: Failed to open new connection
+E (486289) transport_base: Failed to open a new connection
+E (486289) HTTP_CLIENT: Connection failed, sock < 0
+I (495849) eth_uplink: server reachable (HTTP 405)
+I (496049) led: merah nyala (server ok)
+W (505859) HTTP_CLIENT: Connection timed out before data was ready!
+W (505859) eth_uplink: server unreachable: ESP_ERR_HTTP_EAGAIN, HTTP 0
+I (506049) led: merah kedip (server putus)
