@@ -36,10 +36,19 @@ menu "Controller"
             The setup access point "Controller-XXXX" (http://192.168.4.1) comes up when
             no interface has an IP for 15 s. Empty = open AP, otherwise 8..63 characters.
 
+    config CONTROLLER_WEB_PORT
+        int "Web page TCP port"
+        range 1 65535
+        default 1080
+        help
+            TCP port of the config page. Port 80 is often filtered or hijacked by
+            ISP-managed routers, so the page answers on 1080 by default: open
+            http://<ip-controller>:1080/. Also used by server/scan_controller.py.
+
     config CONTROLLER_WEB_PASSWORD
         string "Web page password (user admin)"
         default "admin"
         help
-            HTTP Basic login for the config page on port 80. Empty = no login.
+            HTTP Basic login for the config page. Empty = no login.
 
 endmenu

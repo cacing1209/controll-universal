@@ -13,6 +13,7 @@
 
 static const char *TAG = "web_config";
 
+#define WEB_PORT_DEFAULT 1080
 #define SCAN_MAX 24
 #define URL_FORM_MAX (ETH_UPLINK_URL_MAX * 3) /* every URL byte may arrive percent-encoded */
 #define FORM_MAX (URL_FORM_MAX + 64)          /* largest form: url (or ssid 32 + password 63), plus keys */
@@ -183,6 +184,31 @@ static esp_err_t status_get(httpd_req_t *req)
     json_str(&p, end, built);
     p += sprintf(p, ",\"idf\":");
     json_str(&p, end, app->idf_ver);
+    *p++ = '}';
+    return send_json(req, buf, p - buf);
+}
+
+/*
+ * Identity for network discovery (server/scan_controller.py): answered without login so a scan
+ * can tell this controller apart from any other device that happens to listen on the same port.
+ */
+static esp_err_t id_get(httpd_req_t *req)
+{
+    eth_uplink_status_t s;
+    if (eth_uplink_get_status(&s) != ESP_OK) {
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "uplink not running");
+    }
+    const esp_app_desc_t *app = esp_app_get_description();
+    char buf[256], *p = buf, *end = buf + sizeof(buf) - 1;
+    p += sprintf(p, "{\"device\":\"controller_master\",\"fw\":");
+    json_str(&p, end, app->version);
+    p += sprintf(p, ",\"name\":");
+    json_str(&p, end, app->project_name);
+    p += snprintf(p, end - p, ",\"server_ok\":%s,\"queued\":%u,\"eth_ip\":", s.server_ok ? "true" : "false",
+                  (unsigned)s.queued);
+    json_ip(&p, end, s.eth_ip);
+    p += sprintf(p, ",\"wifi_ip\":");
+    json_ip(&p, end, s.wifi_ip);
     *p++ = '}';
     return send_json(req, buf, p - buf);
 }
@@ -370,18 +396,23 @@ esp_err_t web_config_start(const web_config_config_t *cfg)
                             ESP_ERR_INVALID_ARG, TAG, "password too long");
     }
 
+    uint16_t port = cfg->port ? cfg->port : WEB_PORT_DEFAULT;
     httpd_config_t http_cfg = HTTPD_DEFAULT_CONFIG();
     http_cfg.core_id = cfg->core_id;
+    http_cfg.server_port = port;
+    /* Default ctrl port 32768 is fine, but keep it distinct from a user-chosen server port. */
+    http_cfg.ctrl_port = port == ESP_HTTPD_DEF_CTRL_PORT ? ESP_HTTPD_DEF_CTRL_PORT + 1 : ESP_HTTPD_DEF_CTRL_PORT;
     http_cfg.stack_size = 6144;    /* scan handler keeps SCAN_MAX records on the stack */
     http_cfg.max_open_sockets = 4; /* leave lwIP sockets for the uplink client */
     http_cfg.lru_purge_enable = true;
-    http_cfg.max_uri_handlers = 6;
+    http_cfg.max_uri_handlers = 7;
     ESP_RETURN_ON_ERROR(httpd_start(&s_server, &http_cfg), TAG, "httpd start");
 
     const httpd_uri_t uris[] = {
         {.uri = "/", .method = HTTP_GET, .handler = page_get},
         {.uri = "/api/status", .method = HTTP_GET, .handler = status_get},
         {.uri = "/api/scan", .method = HTTP_GET, .handler = scan_get},
+        {.uri = "/api/id", .method = HTTP_GET, .handler = id_get},
         {.uri = "/api/wifi", .method = HTTP_POST, .handler = wifi_post},
         {.uri = "/api/url", .method = HTTP_POST, .handler = url_post},
         {.uri = "/api/restart", .method = HTTP_POST, .handler = restart_post},
@@ -390,6 +421,6 @@ esp_err_t web_config_start(const web_config_config_t *cfg)
         ESP_RETURN_ON_ERROR(httpd_register_uri_handler(s_server, &uris[i]), TAG, "register %s", uris[i].uri);
     }
     ESP_RETURN_ON_ERROR(httpd_register_err_handler(s_server, HTTPD_404_NOT_FOUND, not_found), TAG, "404 handler");
-    ESP_LOGI(TAG, "web config on port 80%s", s_auth[0] ? " (login admin)" : " (no login)");
+    ESP_LOGI(TAG, "web config on port %u%s", port, s_auth[0] ? " (login admin)" : " (no login)");
     return ESP_OK;
 }

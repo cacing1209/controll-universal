@@ -109,7 +109,11 @@ void app_main(void)
     eth_cfg.ap_password = CONFIG_CONTROLLER_AP_PASSWORD;
     ESP_ERROR_CHECK(eth_uplink_start(&eth_cfg));
 
-    web_config_config_t web_cfg = {.password = CONFIG_CONTROLLER_WEB_PASSWORD, .core_id = 0};
+    web_config_config_t web_cfg = {
+        .password = CONFIG_CONTROLLER_WEB_PASSWORD,
+        .core_id = 0,
+        .port = CONFIG_CONTROLLER_WEB_PORT,
+    };
     ESP_ERROR_CHECK(web_config_start(&web_cfg));
 
 #if PING_PONG

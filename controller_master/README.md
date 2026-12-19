@@ -23,7 +23,7 @@ flowchart LR
   S -- JSON payload --> Q[(FreeRTOS queue)]
   Q --> U[eth_uplink<br/>core 0]
   U -- HTTP POST JSON --> SRV[Server]
-  B[Browser] -- HTTP :80 --> W[web_config<br/>core 0]
+  B[Browser] -- HTTP :1080 --> W[web_config<br/>core 0]
   W -- status / scan / set WiFi --> U
 ```
 
@@ -32,7 +32,7 @@ flowchart LR
 | `link_proto` | `components/link_proto` | controller & device | Encode/decode frame, validasi nama device, CRC |
 | `spi_link_slave` | `components/spi_link_slave` | controller | SPI slave + DMA, memasukkan pesan ke queue |
 | `eth_uplink` | `components/eth_uplink` | controller | Ethernet LAN8720 + WiFi cadangan, dan pengiriman HTTP POST |
-| `web_config` | `components/web_config` | controller | Halaman web konfigurasi WiFi/URL server + status + versi firmware di port 80 |
+| `web_config` | `components/web_config` | controller | Halaman web konfigurasi WiFi/URL server + status + versi firmware di port 1080 |
 | `spi_link_master` | `components/spi_link_master` | device | API kirim pesan ke controller |
 
 ## Wiring
@@ -64,10 +64,12 @@ GPIO0 dipakai sebagai input clock RMII. Kalau board gagal masuk mode download, t
 
 ### WiFi (cadangan) dan halaman web
 
-Atur WiFi lewat browser, mirip Sonoff/Tasmota. Halaman: `http://<ip-controller>/` (login `admin` / `CONTROLLER_WEB_PASSWORD`).
+Atur WiFi lewat browser, mirip Sonoff/Tasmota. Halaman: `http://<ip-controller>:1080/` (login `admin` / `CONTROLLER_WEB_PASSWORD`).
 
-- **Lewat LAN**: buka IP Ethernet controller (cek log `eth got ip`, atau daftar DHCP router).
-- **Tanpa jaringan sama sekali** (kabel lepas dan WiFi belum diatur/gagal) selama 15 s, controller membuka access point `Controller-XXXX` (password `CONTROLLER_AP_PASSWORD`, default `controller`). Sambungkan HP/laptop ke AP itu lalu buka `http://192.168.4.1`. AP mati lagi setelah ada uplink dan tidak ada klien yang tersambung ke AP.
+> **Port 1080, bukan 80.** Banyak router bawaan ISP memfilter atau membajak port 80 ke arah klien LAN, sehingga halaman terlihat "timeout" padahal firmware jalan normal (uplink POST ke server tetap sukses karena itu koneksi keluar). Port diatur di `CONTROLLER_WEB_PORT` (menuconfig) kalau mau dipindah.
+
+- **Lewat LAN**: buka `http://<ip-ethernet-controller>:1080/`. IP-nya ada di log `eth got ip`, di daftar DHCP router, atau cari otomatis dengan `python server/scan_controller.py` (lihat bawah).
+- **Tanpa jaringan sama sekali** (kabel lepas dan WiFi belum diatur/gagal) selama 15 s, controller membuka access point `Controller-XXXX` (password `CONTROLLER_AP_PASSWORD`, default `controller`). Sambungkan HP/laptop ke AP itu lalu buka `http://192.168.4.1:1080`. AP mati lagi setelah ada uplink dan tidak ada klien yang tersambung ke AP. Selama Ethernet masih punya IP, AP ini **tidak** menyala, jadi `192.168.4.1` memang tidak bisa dipakai untuk menguji saat kabel LAN tersambung.
 - Di halaman: lihat status (jalur aktif, IP Ethernet/WiFi, sinyal, server, isi antrian), tekan **Scan jaringan**, pilih SSID, isi password, **Simpan & connect**. Langsung dipakai tanpa reboot dan disimpan di NVS (bertahan setelah reboot/flash ulang firmware). SSID kosong = WiFi station dimatikan.
 - Bagian **Server**: ubah URL tujuan POST lalu **Simpan URL**. Harus `http://` atau `https://` dengan host, maks 159 karakter. Langsung dipakai tanpa reboot (koneksi lama ditutup, pesan yang masih mengantri ikut terkirim ke URL baru) dan disimpan di NVS. **Kosongkan field lalu Simpan = hapus dari NVS, kembali ke `CONTROLLER_SERVER_URL` bawaan firmware**; baris URL di tabel status diberi tanda `(bawaan)`.
 - Bagian **Perangkat**: tombol **Restart controller** (ada konfirmasi) me-reboot board; halaman reload sendiri setelah 6 s.
@@ -81,6 +83,35 @@ Pemilihan jalur:
 - WiFi tetap tersambung di background walaupun Ethernet aktif, jadi perpindahan tidak menunggu proses connect/DHCP. Power save WiFi dimatikan.
 - DNS memakai server DNS dari interface dengan prioritas tertinggi yang punya IP (`CONFIG_ESP_NETIF_SET_DNS_PER_DEFAULT_NETIF`).
 - Hanya 2.4 GHz (batas ESP32). Kalau AP tidak ketemu atau password salah, controller mencoba ulang dengan jeda 1 s ×2 sampai 30 s; status dan kode reason tampil di halaman web.
+
+### Cari IP controller di jaringan (`server/scan_controller.py`)
+
+Scanner untuk menemukan controller tanpa membuka halaman DHCP router. Probe TCP ke port web lalu `GET /api/id`; hanya host yang menjawab JSON identitas (`{"device":"controller_master",...}`) yang dihitung sebagai controller. Endpoint ini tidak butuh login.
+
+```sh
+python server/scan_controller.py                      # otomatis: /24 dari setiap IPv4 lokal
+python server/scan_controller.py --ip 192.168.50      # 3 oktet: 192.168.50.1 .. .254
+python server/scan_controller.py --ip 192.168.50.17   # satu host
+python server/scan_controller.py --ip 192.168.50.0/24 --port 1080 --json
+```
+
+| Opsi | Default | Fungsi |
+|---|---|---|
+| `--ip` | semua IPv4 lokal | 3 oktet, CIDR, atau satu host. Boleh diulang |
+| `--port` | 1080 | Port halaman web (`CONTROLLER_WEB_PORT`) |
+| `--timeout` | 0.4 | Batas waktu per host, detik |
+| `--workers` | 128 | Jumlah probe paralel (254 host ≈ 1 detik) |
+| `--json` | — | Keluaran JSON, bukan tabel |
+
+Contoh keluaran:
+
+```
+scanning 254 host(s) on port 1080 ...
+  controller  http://93.144.178.11:1080/  fw v0.1.0  server ok  queued 0
+  port open, not a controller  93.144.178.1:1080
+```
+
+Exit code 0 kalau ada controller ketemu, 1 kalau tidak. Baris `port open, not a controller` membedakan "port salah/diblokir" dari "ada yang listen tapi bukan controller".
 
 ### LED status
 
@@ -221,6 +252,7 @@ Jalankan `pio run -e wt32-eth01 -t menuconfig`, lalu buka menu **Controller**:
 | `CONTROLLER_WIFI_SSID` | kosong | SSID WiFi awal, maks 32 karakter. Diganti oleh yang disimpan dari web |
 | `CONTROLLER_WIFI_PASSWORD` | kosong | Password WiFi awal. Kosong = jaringan terbuka, selain itu 8–63 karakter |
 | `CONTROLLER_AP_PASSWORD` | `controller` | Password AP setup `Controller-XXXX`. Kosong = AP terbuka |
+| `CONTROLLER_WEB_PORT` | 1080 | Port halaman web. Dipakai juga oleh `server/scan_controller.py --port` |
 | `CONTROLLER_WEB_PASSWORD` | `admin` | Password login halaman web (user `admin`). Kosong = tanpa login |
 
 `sdkconfig.defaults` berisi pengaturan wajib berikut:
@@ -251,7 +283,7 @@ Log normal saat start:
 
 ```
 I eth_uplink: forwarding to http://... on core 0, wifi "MyWiFi"
-I web_config: web config on port 80 (login admin)
+I web_config: web config on port 1080 (login admin)
 I spi_link_slave: listening on host 1 (mosi=15 miso=4 sclk=14 cs=32 ready=33) core 1
 I eth_uplink: eth link up
 I eth_uplink: eth got ip 192.168.1.50 gw 192.168.1.1
@@ -320,7 +352,7 @@ Status untuk indikator: `eth_uplink_server_ok()` (komunikasi terakhir dengan ser
 
 Untuk halaman web (dipakai `web_config`): `eth_uplink_get_status(&st)`, `eth_uplink_wifi_scan(list, &n)` (blocking ±2 s), `eth_uplink_set_wifi(ssid, password)` (simpan ke NVS + connect tanpa reboot), `eth_uplink_set_url(url)` (simpan ke NVS + pakai tanpa reboot; `""` = hapus, kembali ke default firmware).
 
-`web_config_start(&(web_config_config_t){.password = "...", .core_id = 0})` dipanggil setelah `eth_uplink_start`. Endpoint: `GET /`, `GET /api/status`, `GET /api/scan`, `POST /api/wifi` (form `ssid`, `password`), `POST /api/url` (form `url`), `POST /api/restart`. `GET /api/status` juga mengembalikan `fw` (versi dari `version.txt`), `fw_built` (tanggal + jam build), dan `idf` (versi ESP-IDF), diambil dari `esp_app_get_description()`.
+`web_config_start(&(web_config_config_t){.password = "...", .core_id = 0, .port = 1080})` dipanggil setelah `eth_uplink_start`; `.port = 0` berarti 1080. Endpoint: `GET /`, `GET /api/status`, `GET /api/scan`, `GET /api/id`, `POST /api/wifi` (form `ssid`, `password`), `POST /api/url` (form `url`), `POST /api/restart`. `GET /api/status` juga mengembalikan `fw` (versi dari `version.txt`), `fw_built` (tanggal + jam build), dan `idf` (versi ESP-IDF), diambil dari `esp_app_get_description()`. `GET /api/id` adalah satu-satunya endpoint tanpa login, dipakai `server/scan_controller.py` untuk mengenali controller saat scan jaringan.
 
 ### Device (ESP master)
 
