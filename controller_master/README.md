@@ -234,10 +234,21 @@ Cukup ganti URL ke `https://...` (lewat halaman web atau `CONTROLLER_SERVER_URL`
 
 ### Server uji cepat
 
-`server/server.py` (Python 3, tanpa dependency) menerima `POST /api/controller/message`, mencetak setiap pesan, dan menyimpannya ke `messages.jsonl`. Setiap baris log berisi body JSON mentah persis seperti yang dikirim controller. Untuk payload tombol dari slave (lihat `../controller_slave/README.md`), di belakangnya ditambahkan hasil dekode, misalnya `{"b":"l","v":1,"m":"58:2A:BD:74:3D:E8","t":"d"}  -> 58:2A:BD:74:3D:E8 left=1 (digital)`, dan status terakhir disimpan per MAC. `GET /` menampilkan `{"buttons": {mac: {tombol: v}}, "recent": [50 pesan terakhir]}`.
+`server/server.py` (Python 3, tanpa dependency) menerima `POST /api/controller/message`, mencetak setiap pesan, dan menyimpannya ke `messages.jsonl`. Setiap baris log berisi body JSON mentah persis seperti yang dikirim controller. Untuk payload tombol dari slave (lihat `../controller_slave/README.md`), di belakangnya ditambahkan hasil dekode, misalnya `{"b":"l","v":1,"m":"58:2A:BD:74:3D:E8","t":"d"}  -> 58:2A:BD:74:3D:E8 left=1 (digital)`, dan status terakhir disimpan per MAC.
+
+Server juga melacak device yang online. Identitas device diambil dari MAC `m` (slave), selain itu dari IP pengirim (controller). Perubahan status dicetak sekali, bukan tiap pesan:
+
+```
+2026-12-20T19:58:44.551       127.0.0.1  ++ ONLINE  slave 58:2A:BD:74:3D:E8
+2026-12-20T19:58:48.212       127.0.0.1  -- OFFLINE slave 58:2A:BD:74:3D:E8 (silent 15s, 42 msg since 2026-12-20T19:58:44.552)
+2026-12-20T19:59:10.374       127.0.0.1  ++ ONLINE  slave 58:2A:BD:74:3D:E8 (back after silence)
+```
+
+Device dianggap offline kalau diam lebih lama dari `--offline-after` (default 15 detik; controller yang ping tiap `PING_PERIOD_MS` tetap terhitung online). `GET /` menampilkan `{"devices": [...], "online": n, "buttons": {mac: {tombol: v}}, "recent": [50 pesan terakhir]}`, tiap device berisi `id`, `kind`, `ip`, `online`, `first_seen`, `last_seen`, `messages`, `silent_s`.
 
 ```sh
 python server/server.py                                        # http://0.0.0.0:8080
+python server/server.py --offline-after 30                     # lebih toleran untuk device yang jarang kirim
 python server/server.py --port 8443 --cert fullchain.pem --key privkey.pem   # HTTPS langsung (file sertifikat asli)
 ```
 
