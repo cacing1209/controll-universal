@@ -8,6 +8,10 @@
 A host counts as a controller when GET /api/id answers the identity JSON that web_config serves
 (no login needed). Anything else listening on the port is reported as "port open, not a controller",
 which is what tells a filtered port apart from a wrong one.
+
+One board answers on every address it has: Ethernet and WiFi may sit in the same subnet, so a
+single controller shows up twice in a scan. Replies carrying the same eth_ip/wifi_ip pair are
+folded into one entry and its addresses are listed per interface.
 """
 import argparse
 import ipaddress
@@ -80,6 +84,37 @@ def probe(ip, port, timeout):
     return ip, None
 
 
+def board_key(ip, info):
+    """Addresses of one board must collapse into a single entry; falls back to the address itself."""
+    ips = tuple(sorted(a for a in (info.get("eth_ip"), info.get("wifi_ip")) if a))
+    return ips or (ip,)
+
+
+def group(found):
+    """[(ip, identity)] -> [(identity, [address that answered])], one entry per board, scan order."""
+    boards, order = {}, []
+    for ip, info in found:
+        key = board_key(ip, info)
+        if key not in boards:
+            boards[key] = (info, [])
+            order.append(key)
+        boards[key][1].append(ip)
+    return [boards[key] for key in order]
+
+
+def addresses(info, seen):
+    """[(interface, ip, answered)] for the board: its own eth/wifi first, then anything else (setup AP)."""
+    out, rest = [], list(seen)
+    for label in ("eth", "wifi"):
+        ip = info.get(label + "_ip")
+        if ip:
+            answered = ip in rest
+            if answered:
+                rest.remove(ip)
+            out.append((label, ip, answered))
+    return out + [("ap", ip, True) for ip in rest]
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--ip", action="append", metavar="PREFIX",
@@ -115,17 +150,23 @@ def main():
         results = [r for r in pool.map(lambda ip: probe(ip, args.port, args.timeout), targets) if r]
     found = [(ip, info) for ip, info in results if info]
     others = [ip for ip, info in results if not info]
+    boards = group(found)
 
     if args.json:
         json.dump({"port": args.port, "scanned": len(targets),
-                   "controllers": [dict(ip=ip, **info) for ip, info in found],
+                   "controllers": [dict(ip=seen[0], seen=seen, **info) for info, seen in boards],
                    "other_listeners": others}, sys.stdout, indent=2)
         print()
         return 0 if found else 1
 
-    for ip, info in found:
-        print(f"  controller  http://{ip}:{args.port}/  fw {info.get('fw', '?')}  "
+    if boards:
+        print(f"  {len(boards)} controller(s) on {sum(len(s) for _, s in boards)} address(es)")
+    for info, seen in boards:
+        print(f"  controller  fw {info.get('fw', '?')}  "
               f"server {'ok' if info.get('server_ok') else 'down'}  queued {info.get('queued', '?')}")
+        for label, ip, answered in addresses(info, seen):
+            print(f"      {label:4}  http://{ip}:{args.port}/"
+                  + ("" if answered else "  (no answer on this scan)"))
     for ip in others:
         print(f"  port open, not a controller  {ip}:{args.port}")
     if not found:

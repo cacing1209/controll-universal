@@ -103,13 +103,20 @@ python server/scan_controller.py --ip 192.168.50.0/24 --port 1080 --json
 | `--workers` | 128 | Jumlah probe paralel (254 host ≈ 1 detik) |
 | `--json` | — | Keluaran JSON, bukan tabel |
 
+Satu board menjawab di **semua** alamatnya. Kalau Ethernet dan WiFi aktif bersamaan, board yang sama muncul di dua IP. Scanner menyatukannya jadi satu entri berdasarkan pasangan `eth_ip`/`wifi_ip` di `/api/id`, lalu mendaftar alamatnya per interface.
+
 Contoh keluaran:
 
 ```
 scanning 254 host(s) on port 1080 ...
-  controller  http://93.144.178.11:1080/  fw v0.1.0  server ok  queued 0
+  1 controller(s) on 2 address(es)
+  controller  fw v0.1.0  server ok  queued 0
+      eth   http://93.144.178.11:1080/
+      wifi  http://93.144.178.8:1080/
   port open, not a controller  93.144.178.1:1080
 ```
+
+Baris pertama adalah jumlah board, bukan jumlah IP: `1 controller(s) on 2 address(es)` berarti satu board dengan dua interface, bukan dua board. Alamat bertanda `(no answer on this scan)` ada di identitas board tapi tidak ikut terscan (di luar rentang `--ip`, atau interface itu sedang tidak bisa dihubungi).
 
 Exit code 0 kalau ada controller ketemu, 1 kalau tidak. Baris `port open, not a controller` membedakan "port salah/diblokir" dari "ada yang listen tapi bukan controller".
 
