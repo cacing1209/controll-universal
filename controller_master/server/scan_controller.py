@@ -18,8 +18,6 @@ import ipaddress
 import json
 import socket
 import sys
-import urllib.error
-import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
 DEFAULT_PORT = 1080  # CONFIG_CONTROLLER_WEB_PORT
@@ -66,22 +64,48 @@ def hosts_of(spec):
         raise ValueError(f"bad --ip {spec!r}: {e}") from None
 
 
-def probe(ip, port, timeout):
-    """Returns (ip, identity dict) for a controller, (ip, None) for another listener, else None."""
-    try:
-        with socket.create_connection((ip, port), timeout):
-            pass
-    except OSError:
+def ask_id(ip, port, timeout):
+    """One HTTP/1.0 exchange on an open socket: the identity dict, or None for anything else."""
+    req = f"GET {ID_PATH} HTTP/1.0\r\nHost: {ip}:{port}\r\nConnection: close\r\n\r\n".encode()
+    with socket.create_connection((ip, port), timeout) as s:
+        s.settimeout(timeout)
+        s.sendall(req)
+        chunks, total = [], 0
+        while total < 4096:
+            chunk = s.recv(4096)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+    head, _, body = b"".join(chunks).partition(b"\r\n\r\n")
+    if not head.startswith(b"HTTP/1.") or b" 200" not in head.split(b"\r\n", 1)[0]:
         return None
-    url = f"http://{ip}:{port}{ID_PATH}"
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as r:
-            body = json.loads(r.read(4096))
-        if isinstance(body, dict) and body.get("device") == DEVICE:
-            return ip, body
-    except (OSError, ValueError, urllib.error.HTTPError):
-        pass
-    return ip, None
+        info = json.loads(body)
+    except ValueError:
+        return None
+    return info if isinstance(info, dict) and info.get("device") == DEVICE else None
+
+
+def probe(ip, port, timeout, tries):
+    """Returns (ip, identity dict) for a controller, (ip, None) for another listener, else None.
+
+    The controller serves this page from 4 sockets while its uplink task holds a TLS connection,
+    so a single tight exchange can lose the race; a listener that answered once is retried before
+    it is written off as "not a controller". Hosts that never accept are reported as absent.
+    """
+    listening = False
+    for _ in range(tries):
+        try:
+            info = ask_id(ip, port, timeout)
+        except OSError:
+            if not listening:
+                continue
+            info = None
+        listening = True
+        if info:
+            return ip, info
+    return (ip, None) if listening else None
 
 
 def board_key(ip, info):
@@ -121,12 +145,16 @@ def main():
                     help="3 octets (192.168.50), a CIDR (192.168.50.0/24) or one host; repeatable. "
                          "Default: the /24 of every local IPv4")
     ap.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"web config port (default {DEFAULT_PORT})")
-    ap.add_argument("--timeout", type=float, default=0.4, help="per-host timeout in seconds (default 0.4)")
+    ap.add_argument("--timeout", type=float, default=0.6, help="per-attempt timeout in seconds (default 0.6)")
+    ap.add_argument("--tries", type=int, default=2, metavar="N",
+                    help="attempts per listening host before it is written off (default 2)")
     ap.add_argument("--workers", type=int, default=128, help="parallel probes (default 128)")
     ap.add_argument("--json", action="store_true", help="print the result as JSON instead of a table")
     args = ap.parse_args()
     if not 1 <= args.port <= 65535:
         ap.error("--port must be 1..65535")
+    if args.tries < 1:
+        ap.error("--tries must be at least 1")
 
     specs = args.ip
     if not specs:
@@ -147,7 +175,7 @@ def main():
     if not args.json:
         print(f"scanning {len(targets)} host(s) on port {args.port} ...")
     with ThreadPoolExecutor(max_workers=min(args.workers, max(len(targets), 1))) as pool:
-        results = [r for r in pool.map(lambda ip: probe(ip, args.port, args.timeout), targets) if r]
+        results = [r for r in pool.map(lambda ip: probe(ip, args.port, args.timeout, args.tries), targets) if r]
     found = [(ip, info) for ip, info in results if info]
     others = [ip for ip, info in results if not info]
     boards = group(found)

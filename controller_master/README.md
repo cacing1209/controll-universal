@@ -81,7 +81,7 @@ Pemilihan jalur:
 - Kabel dicabut atau DHCP Ethernet hilang → trafik otomatis pindah ke WiFi. Kabel tersambung lagi dan dapat IP → kembali ke Ethernet.
 - Setiap ada interface dapat/kehilangan IP, koneksi ke server dibuka ulang lewat jalur yang aktif (ada satu handshake TLS lagi kalau `https`).
 - WiFi tetap tersambung di background walaupun Ethernet aktif, jadi perpindahan tidak menunggu proses connect/DHCP. Power save WiFi dimatikan.
-- DNS memakai server DNS dari interface dengan prioritas tertinggi yang punya IP (`CONFIG_ESP_NETIF_SET_DNS_PER_DEFAULT_NETIF`).
+- DNS memakai server DNS dari interface dengan prioritas tertinggi yang punya IP (`CONFIG_ESP_NETIF_SET_DNS_PER_DEFAULT_NETIF`). Nama server **selalu** diresolve sebagai IPv4 (`HTTP_ADDR_TYPE_INET`): board tidak punya alamat IPv6 global (`LWIP_IPV6_AUTOCONFIG` mati), jadi record AAAA — yang dipunyai hampir semua host di belakang Cloudflare — hanya berujung `esp-tls: select() timeout` setelah 5 s dan satu pesan gagal terkirim.
 - Hanya 2.4 GHz (batas ESP32). Kalau AP tidak ketemu atau password salah, controller mencoba ulang dengan jeda 1 s ×2 sampai 30 s; status dan kode reason tampil di halaman web.
 
 ### Cari IP controller di jaringan (`server/scan_controller.py`)
@@ -99,7 +99,8 @@ python server/scan_controller.py --ip 192.168.50.0/24 --port 1080 --json
 |---|---|---|
 | `--ip` | semua IPv4 lokal | 3 oktet, CIDR, atau satu host. Boleh diulang |
 | `--port` | 1080 | Port halaman web (`CONTROLLER_WEB_PORT`) |
-| `--timeout` | 0.4 | Batas waktu per host, detik |
+| `--timeout` | 0.6 | Batas waktu per percobaan, detik |
+| `--tries` | 2 | Percobaan per host yang listen sebelum dianggap bukan controller |
 | `--workers` | 128 | Jumlah probe paralel (254 host ≈ 1 detik) |
 | `--json` | — | Keluaran JSON, bukan tabel |
 
@@ -119,6 +120,8 @@ scanning 254 host(s) on port 1080 ...
 Baris pertama adalah jumlah board, bukan jumlah IP: `1 controller(s) on 2 address(es)` berarti satu board dengan dua interface, bukan dua board. Alamat bertanda `(no answer on this scan)` ada di identitas board tapi tidak ikut terscan (di luar rentang `--ip`, atau interface itu sedang tidak bisa dihubungi).
 
 Exit code 0 kalau ada controller ketemu, 1 kalau tidak. Baris `port open, not a controller` membedakan "port salah/diblokir" dari "ada yang listen tapi bukan controller".
+
+Halaman web controller hanya punya 4 socket (`max_open_sockets`) dan berbagi CPU dengan task uplink yang sedang TLS, jadi satu percobaan tunggal bisa kalah balapan dan board yang hidup hilang dari hasil scan. Itu sebabnya `--tries` default 2: host yang pernah menerima koneksi dicoba ulang sebelum ditulis sebagai bukan controller. Kalau hasilnya masih naik-turun, naikkan `--timeout` dulu, baru `--tries`.
 
 ### LED status
 

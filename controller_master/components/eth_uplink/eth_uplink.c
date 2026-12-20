@@ -482,6 +482,11 @@ static void probe_server(esp_http_client_handle_t http)
  * HTTP client whose socket is bound to one interface. The default route alone is not enough:
  * when Ethernet and WiFi share a subnet, lwIP sends LAN destinations out of whichever interface
  * matches the subnet first, which is WiFi (added last).
+ *
+ * IPv4 only: SO_BINDTODEVICE picks the interface, but on a dual-stack host getaddrinfo(AF_UNSPEC)
+ * may hand back the AAAA record of a server that is reachable over IPv4 from this LAN. The board
+ * has no global IPv6 address (LWIP_IPV6_AUTOCONFIG off), so connect() to it only ever ends in the
+ * 5 s "select() timeout" seen in the logs, one lost exchange per attempt.
  */
 static esp_http_client_handle_t http_open(eth_uplink_iface_t iface)
 {
@@ -498,6 +503,7 @@ static esp_http_client_handle_t http_open(eth_uplink_iface_t iface)
         .keep_alive_enable = true,
         .crt_bundle_attach = esp_crt_bundle_attach,
         .if_name = &ifr, /* copied by the client */
+        .addr_type = HTTP_ADDR_TYPE_INET,
     };
     esp_http_client_handle_t http = esp_http_client_init(&http_cfg);
     if (http) {
