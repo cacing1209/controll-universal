@@ -64,7 +64,7 @@ GPIO0 dipakai sebagai input clock RMII. Kalau board gagal masuk mode download, t
 
 ### WiFi (cadangan) dan halaman web
 
-Atur WiFi lewat browser, mirip Sonoff/Tasmota. Halaman: `http://<ip-controller>:1080/` (login `admin` / `CONTROLLER_WEB_PASSWORD`).
+Atur WiFi lewat browser, mirip Sonoff/Tasmota. Halaman: `http://<ip-controller>:1080/` (login `admin` / `CONTROLLER_WEB_PASSWORD`). Halamannya HTML polos tanpa stylesheet — tabel `border=1` dan kontrol bawaan browser — supaya kecil dan cepat dirender di HP tua; satu-satunya pewarnaan adalah hijau/merah pada nilai status.
 
 > **Port 1080, bukan 80.** Banyak router bawaan ISP memfilter atau membajak port 80 ke arah klien LAN, sehingga halaman terlihat "timeout" padahal firmware jalan normal (uplink POST ke server tetap sukses karena itu koneksi keluar). Port diatur di `CONTROLLER_WEB_PORT` (menuconfig) kalau mau dipindah.
 
