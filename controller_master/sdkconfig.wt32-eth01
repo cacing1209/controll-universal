@@ -695,7 +695,9 @@ CONFIG_PARTITION_TABLE_MD5=y
 #
 # Controller
 #
-CONFIG_CONTROLLER_SERVER_URL="https://controller.lisokomkedunglo.fyi/api/controller/message"
+# default:
+# CONFIG_CONTROLLER_DEBUG_SERIAL is not set
+CONFIG_CONTROLLER_SERVER_URL=""
 # default:
 CONFIG_CONTROLLER_MSG_QUEUE_LEN=64
 # default:
@@ -882,7 +884,6 @@ CONFIG_ESP_TLS_USING_MBEDTLS=y
 # CONFIG_ESP_TLS_CUSTOM_STACK is not set
 # default:
 # CONFIG_ESP_TLS_USE_SECURE_ELEMENT is not set
-# default:
 CONFIG_ESP_TLS_CLIENT_SESSION_TICKETS=y
 # default:
 # CONFIG_ESP_TLS_SERVER_SESSION_TICKETS is not set
