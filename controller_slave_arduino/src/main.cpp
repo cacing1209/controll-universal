@@ -41,7 +41,14 @@ static int sent; /* last state the server acknowledged; boot assumes all release
 static char mac_str[18]; /* "AA:BB:CC:DD:EE:FF", identifies this slave to the server */
 static uint32_t last_tx_ms;
 
-/* Builds and sends one button event; the only place a payload is created. */
+/*
+ * Builds and sends one button event; the only place a payload is created.
+ *
+ * "ts" is the slave's millis() at the moment the event is known, taken before the SPI transfer so
+ * it covers the whole chain (SPI handshake + retries, controller queue, HTTP POST). The slave has
+ * no clock, so ts is only comparable to itself: the server derives the delay from how much the
+ * (arrival - ts) difference grows above its own minimum, which cancels the unknown clock offset.
+ */
 static bool send_button(const char *code, bool on, const char *name)
 {
     JsonDocument doc;
@@ -49,6 +56,7 @@ static bool send_button(const char *code, bool on, const char *name)
     doc["v"] = on ? 1 : 0;
     doc["m"] = mac_str;
     doc["t"] = "d";
+    doc["ts"] = millis();
     char json[LINK_PAYLOAD_MAX + 1];
     size_t len = serializeJson(doc, json, sizeof(json));
     esp_err_t err = spi_link_master_send(json, len, SEND_TIMEOUT_MS);

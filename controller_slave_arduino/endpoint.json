@@ -38,9 +38,16 @@
       "name": "type",
       "type": "string",
       "values": { "d": "digital", "a": "analog" }
+    },
+    "ts": {
+      "name": "timestamp",
+      "type": "number",
+      "unit": "milliseconds",
+      "source": "millis() on the slave, stamped before the SPI transfer",
+      "note": "free-running since slave boot, no wall-clock meaning and it wraps after ~49 days; the server compares it only against earlier messages from the same slave to derive transit delay"
     }
   },
-  "example": { "b": "u", "v": 1, "m": "AA:BB:CC:DD:EE:FF", "t": "d" },
+  "example": { "b": "u", "v": 1, "m": "AA:BB:CC:DD:EE:FF", "t": "d", "ts": 12345 },
   "pins": {
     "u": 25,
     "d": 26,
