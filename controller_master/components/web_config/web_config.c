@@ -48,7 +48,10 @@ static const char PAGE[] =
     "<p><small>Harus diawali http:// atau https://. Kosongkan lalu Simpan = kembali ke URL bawaan "
     "firmware. Pesan yang masih mengantri ikut dikirim ke URL baru.</small></p></section>"
     "<section><h2>Perangkat</h2><button id=rb>Restart controller</button>"
-    "<small id=rmsg></small></section>"
+    "<button id=fr>Reset pabrik (hapus WiFi &amp; URL)</button>"
+    "<small id=rmsg></small>"
+    "<p><small>Reset pabrik menghapus SSID, password WiFi dan URL server dari NVS, lalu board "
+    "restart. Setelah itu semuanya kosong: atur ulang lewat AP <b>Controller-XXXX</b>.</small></p></section>"
     "<script>"
     "const $=id=>document.getElementById(id);"
     "const WS=['mati','menghubungkan...','terhubung','gagal, mencoba ulang'];"
@@ -61,8 +64,8 @@ static const char PAGE[] =
     "s.wifi_state==2?'ok':s.wifi_state==3?'bad':'');"
     "if(s.wifi_ip)row('IP WiFi',s.wifi_ip+' ('+s.wifi_rssi+' dBm)');"
     "row('Server',s.server_ok?'ok':'tidak terhubung',s.server_ok?'ok':'bad');"
-    "row('URL',s.server_url+(s.url_default?' (bawaan)':''));"
-    "if(s.url_default)$('url').placeholder=s.server_url;"
+    "row('URL',s.server_url?s.server_url+(s.url_default?' (bawaan)':''):'belum diatur',s.server_url?'':'bad');"
+    "if(s.url_default&&s.server_url)$('url').placeholder=s.server_url;"
     "if(!$('url').dataset.set){$('url').value=s.url_default?'':s.server_url;$('url').dataset.set=1}"
     "row('Antrian',s.queued+' pesan');if(s.ap_on)row('Setup AP',s.ap_ssid+' ('+s.ap_clients+' klien)');"
     "row('Firmware',s.fw+' (build '+s.fw_built+', IDF '+s.idf+')');"
@@ -84,6 +87,12 @@ static const char PAGE[] =
     "$('rb').onclick=async()=>{if(!confirm('Restart controller sekarang?'))return;"
     "$('rb').disabled=1;$('rmsg').textContent='restarting...';"
     "try{await fetch('/api/restart',{method:'POST'})}catch(e){}"
+    "setTimeout(()=>location.reload(),6000)};"
+    "$('fr').onclick=async()=>{"
+    "if(!confirm('Hapus SSID, password WiFi dan URL server, lalu restart?'))return;"
+    "$('fr').disabled=1;$('rmsg').textContent='mereset...';"
+    "try{const r=await fetch('/api/reset',{method:'POST'});"
+    "$('rmsg').textContent=r.ok?'direset, restarting...':'gagal: '+await r.text()}catch(e){}"
     "setTimeout(()=>location.reload(),6000)};"
     "status();setInterval(status,2000);"
     "</script></body></html>";
@@ -373,6 +382,33 @@ static esp_err_t restart_post(httpd_req_t *req)
     return err;
 }
 
+static void reset_now(void *arg)
+{
+    ESP_LOGW(TAG, "factory reset requested from the web page");
+    esp_restart();
+}
+
+/* Erases the saved WiFi network and server URL, answers, then reboots into the factory state. */
+static esp_err_t reset_post(httpd_req_t *req)
+{
+    if (!authorized(req)) {
+        return ESP_OK;
+    }
+    esp_err_t err = eth_uplink_factory_reset();
+    if (err != ESP_OK) {
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, esp_err_to_name(err));
+    }
+    err = httpd_resp_sendstr(req, "reset");
+    const esp_timer_create_args_t args = {.callback = reset_now, .name = "factory_reset"};
+    esp_timer_handle_t t;
+    if (esp_timer_create(&args, &t) == ESP_OK) {
+        esp_timer_start_once(t, 500 * 1000);
+    } else {
+        esp_restart();
+    }
+    return err;
+}
+
 /* Unknown paths (/login, /index.html, ...) land on the page instead of a bare 404. */
 static esp_err_t not_found(httpd_req_t *req, httpd_err_code_t err)
 {
@@ -405,7 +441,7 @@ esp_err_t web_config_start(const web_config_config_t *cfg)
     http_cfg.stack_size = 6144;    /* scan handler keeps SCAN_MAX records on the stack */
     http_cfg.max_open_sockets = 4; /* leave lwIP sockets for the uplink client */
     http_cfg.lru_purge_enable = true;
-    http_cfg.max_uri_handlers = 7;
+    http_cfg.max_uri_handlers = 8;
     ESP_RETURN_ON_ERROR(httpd_start(&s_server, &http_cfg), TAG, "httpd start");
 
     const httpd_uri_t uris[] = {
@@ -416,6 +452,7 @@ esp_err_t web_config_start(const web_config_config_t *cfg)
         {.uri = "/api/wifi", .method = HTTP_POST, .handler = wifi_post},
         {.uri = "/api/url", .method = HTTP_POST, .handler = url_post},
         {.uri = "/api/restart", .method = HTTP_POST, .handler = restart_post},
+        {.uri = "/api/reset", .method = HTTP_POST, .handler = reset_post},
     };
     for (size_t i = 0; i < sizeof(uris) / sizeof(uris[0]); i++) {
         ESP_RETURN_ON_ERROR(httpd_register_uri_handler(s_server, &uris[i]), TAG, "register %s", uris[i].uri);

@@ -71,9 +71,9 @@ Atur WiFi lewat browser, mirip Sonoff/Tasmota. Halaman: `http://<ip-controller>:
 - **Lewat LAN**: buka `http://<ip-ethernet-controller>:1080/`. IP-nya ada di log `eth got ip`, di daftar DHCP router, atau cari otomatis dengan `python server/scan_controller.py` (lihat bawah).
 - **Tanpa jaringan sama sekali** (kabel lepas dan WiFi belum diatur/gagal) selama 15 s, controller membuka access point `Controller-XXXX` (password `CONTROLLER_AP_PASSWORD`, default `controller`). Sambungkan HP/laptop ke AP itu lalu buka `http://192.168.4.1:1080`. AP mati lagi setelah ada uplink dan tidak ada klien yang tersambung ke AP. Selama Ethernet masih punya IP, AP ini **tidak** menyala, jadi `192.168.4.1` memang tidak bisa dipakai untuk menguji saat kabel LAN tersambung.
 - Di halaman: lihat status (jalur aktif, IP Ethernet/WiFi, sinyal, server, isi antrian), tekan **Scan jaringan**, pilih SSID, isi password, **Simpan & connect**. Langsung dipakai tanpa reboot dan disimpan di NVS (bertahan setelah reboot/flash ulang firmware). SSID kosong = WiFi station dimatikan.
-- Bagian **Server**: ubah URL tujuan POST lalu **Simpan URL**. Harus `http://` atau `https://` dengan host, maks 159 karakter. Langsung dipakai tanpa reboot (koneksi lama ditutup, pesan yang masih mengantri ikut terkirim ke URL baru) dan disimpan di NVS. **Kosongkan field lalu Simpan = hapus dari NVS, kembali ke `CONTROLLER_SERVER_URL` bawaan firmware**; baris URL di tabel status diberi tanda `(bawaan)`.
-- Bagian **Perangkat**: tombol **Restart controller** (ada konfirmasi) me-reboot board; halaman reload sendiri setelah 6 s.
-- `CONTROLLER_WIFI_SSID`/`CONTROLLER_WIFI_PASSWORD`/`CONTROLLER_SERVER_URL` di menuconfig hanya nilai awal selama belum ada yang disimpan dari web. Untuk WiFi, kembali ke nilai menuconfig dengan menghapus NVS: `pio run -e wt32-eth01 -t erase` lalu upload ulang; untuk URL cukup kosongkan field di halaman web.
+- Bagian **Server**: ubah URL tujuan POST lalu **Simpan URL**. Harus `http://` atau `https://` dengan host, maks 159 karakter. Langsung dipakai tanpa reboot (koneksi lama ditutup, pesan yang masih mengantri ikut terkirim ke URL baru) dan disimpan di NVS. **Kosongkan field lalu Simpan = hapus dari NVS, kembali ke `CONTROLLER_SERVER_URL` bawaan firmware**; baris URL di tabel status diberi tanda `(bawaan)`. Bawaan firmware sendiri kosong, jadi board yang belum diatur menampilkan `belum diatur`: tidak ada yang dikirim, pesan menumpuk di antrian, dan LED merah tetap kedip sampai URL diisi.
+- Bagian **Perangkat**: tombol **Restart controller** (ada konfirmasi) me-reboot board; halaman reload sendiri setelah 6 s. Tombol **Reset pabrik** (ada konfirmasi) menghapus SSID, password WiFi dan URL server dari NVS, langsung mematikan station, lalu board restart ke kondisi kosong — setelah itu satu-satunya jalan masuk adalah LAN atau AP `Controller-XXXX`.
+- `CONTROLLER_WIFI_SSID`/`CONTROLLER_WIFI_PASSWORD`/`CONTROLLER_SERVER_URL` di menuconfig semuanya kosong secara bawaan dan hanya jadi nilai awal selama belum ada yang disimpan dari web. Untuk kembali ke kondisi pabrik tanpa kabel serial: **Reset pabrik** di halaman web; lewat serial: `pio run -e wt32-eth01 -t erase` lalu upload ulang.
 
 Pemilihan jalur:
 
@@ -270,7 +270,7 @@ Jalankan `pio run -e wt32-eth01 -t menuconfig`, lalu buka menu **Controller**:
 
 | Opsi | Default | Fungsi |
 |---|---|---|
-| `CONTROLLER_SERVER_URL` | `http://192.168.1.10:8080/api/messages` | Tujuan POST bawaan, maks 159 karakter. Diganti oleh yang disimpan dari web |
+| `CONTROLLER_SERVER_URL` | kosong | Tujuan POST bawaan, maks 159 karakter. Kosong = belum ada server, pesan ditahan di antrian. Diganti oleh yang disimpan dari web |
 | `CONTROLLER_MSG_QUEUE_LEN` | 64 | Jumlah pesan yang bisa ditampung saat server/link down |
 | `CONTROLLER_WIFI_SSID` | kosong | SSID WiFi awal, maks 32 karakter. Diganti oleh yang disimpan dari web |
 | `CONTROLLER_WIFI_PASSWORD` | kosong | Password WiFi awal. Kosong = jaringan terbuka, selain itu 8–63 karakter |

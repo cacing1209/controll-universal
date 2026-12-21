@@ -35,7 +35,7 @@ extern "C" {
 #define ETH_UPLINK_URL_MAX 160 /* buffer size, so 159 characters */
 
 typedef struct {
-    const char *url;         /* http:// or https:// (certificate bundle); default, copied */
+    const char *url;         /* http:// or https:// (certificate bundle), or "" for none; default, copied */
     QueueHandle_t in_queue;  /* items are link_msg_t */
     int core_id;             /* core for the EMAC rx task and the HTTP task */
     UBaseType_t task_prio;
@@ -139,9 +139,17 @@ esp_err_t eth_uplink_set_wifi(const char *ssid, const char *password);
 /*
  * Saves the server URL to NVS and uses it from the next exchange on (no reboot); queued messages
  * are kept and go to the new URL. url "" erases the saved value and restores the compiled-in
- * default. Must be http:// or https:// and shorter than ETH_UPLINK_URL_MAX.
+ * default, which may itself be empty: then nothing is sent and server_ok stays false until a URL
+ * is saved. Must be http:// or https:// and shorter than ETH_UPLINK_URL_MAX.
  */
 esp_err_t eth_uplink_set_url(const char *url);
+
+/*
+ * Erases the saved WiFi network and server URL from NVS and applies the factory state right away
+ * (station off, compiled-in default URL): no reboot needed. The setup AP comes up on its own once
+ * no interface has an IP.
+ */
+esp_err_t eth_uplink_factory_reset(void);
 
 #ifdef __cplusplus
 }

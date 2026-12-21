@@ -90,6 +90,20 @@ static bool url_valid(const char *url)
     return host && *host && *host != '/';
 }
 
+/* An empty URL means "no server configured": nothing is sent and the LED never shows "server ok". */
+static volatile bool s_url_set;
+
+/*
+ * IP bits that still mean something right now. A DHCP lease survives the cable being pulled
+ * (ESP_NETIF_IP_LOST_TIMER_INTERVAL is 120 s), so an Ethernet IP only counts while the PHY
+ * reports link up.
+ */
+static EventBits_t live_bits(void)
+{
+    EventBits_t bits = xEventGroupGetBits(s_events);
+    return s_eth_link ? bits : bits & ~BIT_ETH_IP;
+}
+
 static void ip_lost(EventBits_t bit)
 {
     EventBits_t left = xEventGroupClearBits(s_events, bit) & ~bit;
@@ -195,7 +209,7 @@ static void ap_set(bool on)
 static void supervisor_cb(void *arg)
 {
     static int no_ip_s;
-    if (xEventGroupGetBits(s_events) & BIT_ANY_IP) {
+    if (live_bits() & BIT_ANY_IP) {
         no_ip_s = 0;
         if (s_ap_on && s_ap_clients == 0) {
             ap_set(false);
@@ -389,12 +403,17 @@ static void load_server_url(void)
         nvs_close(h);
         if (found) {
             s_url_is_default = false;
+            s_url_set = true;
             ESP_LOGI(TAG, "server url from nvs: %s", s_url);
             return;
         }
     }
     strcpy(s_url, s_url_def);
     s_url_is_default = true;
+    s_url_set = s_url[0] != '\0';
+    if (!s_url_set) {
+        ESP_LOGW(TAG, "no server url set: messages stay queued until one is saved from the web page");
+    }
 }
 
 /* Station (backup uplink, DHCP, lower route priority) plus the on-demand setup AP. */
@@ -523,13 +542,23 @@ static void uplink_task(void *arg)
     const TickType_t probe_every = pdMS_TO_TICKS(s_cfg.probe_interval_ms);
     link_msg_t msg;
     for (;;) {
-        xEventGroupWaitBits(s_events, BIT_ANY_IP, pdFALSE, pdFALSE, portMAX_DELAY);
+        /* Re-checked every second: a stale lease on an unplugged cable must not keep the task running. */
+        if ((live_bits() & BIT_ANY_IP) == 0 || !s_url_set) {
+            if (http) {
+                esp_http_client_cleanup(http);
+                http = NULL;
+            }
+            s_server_ok = false;
+            xEventGroupClearBits(s_events, BIT_NET_CHANGE);
+            vTaskDelay(pdMS_TO_TICKS(500));
+            continue;
+        }
         if ((xEventGroupClearBits(s_events, BIT_NET_CHANGE) & BIT_NET_CHANGE) || http == NULL) {
             if (http) {
                 esp_http_client_cleanup(http);
                 http = NULL;
             }
-            EventBits_t bits = xEventGroupGetBits(s_events);
+            EventBits_t bits = live_bits();
             if ((bits & BIT_ANY_IP) == 0) {
                 continue;
             }
@@ -573,7 +602,7 @@ esp_err_t eth_uplink_get_status(eth_uplink_status_t *out)
 {
     ESP_RETURN_ON_FALSE(out, ESP_ERR_INVALID_ARG, TAG, "out required");
     ESP_RETURN_ON_FALSE(s_task, ESP_ERR_INVALID_STATE, TAG, "not started");
-    EventBits_t bits = xEventGroupGetBits(s_events);
+    EventBits_t bits = live_bits();
     *out = (eth_uplink_status_t){
         .active = bits & BIT_ETH_IP ? ETH_UPLINK_IF_ETH : bits & BIT_WIFI_IP ? ETH_UPLINK_IF_WIFI : ETH_UPLINK_IF_NONE,
         .eth_link = s_eth_link,
@@ -702,19 +731,56 @@ esp_err_t eth_uplink_set_url(const char *url)
     xSemaphoreTake(s_api_lock, portMAX_DELAY);
     strcpy(s_url, to_default ? s_url_def : url);
     s_url_is_default = to_default;
+    s_url_set = s_url[0] != '\0';
     xSemaphoreGive(s_api_lock);
     /* Drop the client bound to the old URL; the queue keeps every unsent message. */
     xEventGroupSetBits(s_events, BIT_NET_CHANGE);
     s_server_ok = false;
-    ESP_LOGI(TAG, "server url set to %s%s", s_url, to_default ? " (default)" : "");
+    ESP_LOGI(TAG, "server url set to %s%s", s_url[0] ? s_url : "(none)", to_default ? " (default)" : "");
     return ESP_OK;
+}
+
+/*
+ * Factory state: no saved WiFi network, no saved server URL. The station is stopped and the
+ * uplink idles (the setup AP comes up by itself once no interface has an IP), so the board can
+ * be commissioned again from the web page without a reboot.
+ */
+esp_err_t eth_uplink_factory_reset(void)
+{
+    ESP_RETURN_ON_FALSE(s_task, ESP_ERR_INVALID_STATE, TAG, "not started");
+    nvs_handle_t h;
+    ESP_RETURN_ON_ERROR(nvs_open(NVS_NS, NVS_READWRITE, &h), TAG, "nvs open");
+    esp_err_t err = nvs_erase_all(h);
+    if (err == ESP_OK) {
+        err = nvs_commit(h);
+    }
+    nvs_close(h);
+    ESP_RETURN_ON_ERROR(err, TAG, "nvs erase");
+
+    xSemaphoreTake(s_api_lock, portMAX_DELAY);
+    sta_pause();
+    s_ssid[0] = '\0';
+    s_pass[0] = '\0';
+    err = sta_apply_config();
+    s_wifi_reason = 0;
+    s_wifi_state = ETH_UPLINK_WIFI_OFF;
+    sta_resume(); /* empty SSID: sta_connect leaves the station off */
+    strcpy(s_url, s_url_def);
+    s_url_is_default = true;
+    s_url_set = s_url[0] != '\0';
+    xSemaphoreGive(s_api_lock);
+    xEventGroupSetBits(s_events, BIT_NET_CHANGE);
+    s_server_ok = false;
+    ESP_LOGW(TAG, "factory reset: wifi and server url cleared");
+    return err;
 }
 
 esp_err_t eth_uplink_start(const eth_uplink_config_t *cfg)
 {
     ESP_RETURN_ON_FALSE(cfg && cfg->in_queue, ESP_ERR_INVALID_ARG, TAG, "in_queue required");
-    ESP_RETURN_ON_FALSE(url_valid(cfg->url), ESP_ERR_INVALID_ARG, TAG,
-                        "url must be http:// or https:// with a host, under %d chars", ETH_UPLINK_URL_MAX);
+    /* "" is allowed: a board ships with no server configured and is set up from the web page. */
+    ESP_RETURN_ON_FALSE(!cfg->url || cfg->url[0] == '\0' || url_valid(cfg->url), ESP_ERR_INVALID_ARG, TAG,
+                        "url must be empty, or http:// or https:// with a host, under %d chars", ETH_UPLINK_URL_MAX);
     ESP_RETURN_ON_FALSE(!cfg->wifi_ssid || strlen(cfg->wifi_ssid) < sizeof(s_ssid), ESP_ERR_INVALID_ARG, TAG,
                         "wifi ssid max 32 chars");
     ESP_RETURN_ON_FALSE(password_valid(cfg->wifi_password) && password_valid(cfg->ap_password), ESP_ERR_INVALID_ARG,
@@ -725,7 +791,7 @@ esp_err_t eth_uplink_start(const eth_uplink_config_t *cfg)
 
     s_cfg = *cfg;
     s_cfg.url = NULL; /* the live URL is s_url; the default is kept in s_url_def */
-    strcpy(s_url_def, cfg->url);
+    strcpy(s_url_def, cfg->url ? cfg->url : "");
     strcpy(s_ap_pass, cfg->ap_password ? cfg->ap_password : "");
     s_events = xEventGroupCreate();
     s_api_lock = xSemaphoreCreateMutex();
@@ -748,7 +814,7 @@ esp_err_t eth_uplink_start(const eth_uplink_config_t *cfg)
     ESP_RETURN_ON_FALSE(xTaskCreatePinnedToCore(uplink_task, "eth_uplink", cfg->task_stack, NULL, cfg->task_prio,
                                                 &s_task, cfg->core_id) == pdPASS,
                         ESP_ERR_NO_MEM, TAG, "task create");
-    ESP_LOGI(TAG, "forwarding to %s%s on core %d, wifi \"%s\"", s_url, s_url_is_default ? " (default)" : "",
-             cfg->core_id, s_ssid[0] ? s_ssid : "(none)");
+    ESP_LOGI(TAG, "forwarding to %s%s on core %d, wifi \"%s\"", s_url[0] ? s_url : "(no server url set)",
+             s_url[0] && s_url_is_default ? " (default)" : "", cfg->core_id, s_ssid[0] ? s_ssid : "(none)");
     return ESP_OK;
 }
