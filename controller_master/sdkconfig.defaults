@@ -9,7 +9,7 @@ CONFIG_SPI_SLAVE_ISR_IN_IRAM=y
 # WT32-ETH01 has 4 MB flash; WiFi + Ethernet + TLS exceed the default 1 MB app partition.
 CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
 CONFIG_PARTITION_TABLE_SINGLE_APP_LARGE=y
-# Compile ESP_LOGD in; DEBUG_SYS in src/main.c enables it at runtime
+# Compile ESP_LOGD in; CONTROLLER_DEBUG_SERIAL in src/Kconfig.projbuild enables it at runtime
 CONFIG_LOG_MAXIMUM_LEVEL_DEBUG=y
 # TLS handshake speed: ECC is software-only on ESP32; at 160 MHz / -Os the handshake took > 5 s,
 # tripping the task WDT. Even optimized it takes ~2 s, so the server must tolerate a slow client
@@ -17,6 +17,12 @@ CONFIG_LOG_MAXIMUM_LEVEL_DEBUG=y
 CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
 CONFIG_MBEDTLS_COMPILER_OPTIMIZATION_PERF=y
 CONFIG_MBEDTLS_ECP_FIXED_POINT_OPTIM=y
+# Session tickets (RFC 5077): a reconnect resumes the previous session instead of redoing the ECC
+# key exchange, which is the whole ~2 s cost above. Measured on the link: a full handshake stalled
+# the queue for 2.2 s and released 7 messages in a burst. mbedTLS already had the client half
+# enabled; this turns on the esp-tls layer that keeps the ticket across connections, and
+# eth_uplink asks for it with .save_client_session. HTTPS is unchanged, only the resume path.
+CONFIG_ESP_TLS_CLIENT_SESSION_TICKETS=y
 # Cloudflare (trycloudflare.com) sends GTS Root R4 cross-signed by the retired "GlobalSign Root CA";
 # without this the bundle only looks up the top issuer and fails with "No matching trusted root".
 CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_CROSS_SIGNED_VERIFY=y

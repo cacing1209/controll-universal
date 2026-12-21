@@ -450,6 +450,28 @@ static esp_err_t wifi_start(void)
     return esp_timer_start_periodic(s_supervisor_timer, 1000 * 1000);
 }
 
+/*
+ * A TLS handshake costs ~2 s on this chip (see sdkconfig.defaults), so a connection is worth far
+ * more than one message. esp_http_client_perform() fails both when the socket is dead and when the
+ * server merely answered too slowly; closing on the first failure throws away a healthy session
+ * for every hiccup and stalls the queue for the next handshake.
+ *
+ * So a failure is tolerated once: the next message retries on the same connection. Only when that
+ * retry fails too is the socket assumed dead and closed, which also bounds the damage -- after a
+ * close the client reconnects on the following perform() and never loops on a stale socket.
+ */
+static int s_post_fails;
+
+static void transport_failed(esp_http_client_handle_t http, const char *what)
+{
+    if (++s_post_fails >= 2) {
+        DBG_LOGW(TAG, "%s: second failure in a row, dropping the connection", what);
+        esp_http_client_close(http);
+        s_post_fails = 0;
+    }
+    s_server_ok = false;
+}
+
 /* Returns true when the server acknowledged the message with 2xx. */
 static bool post_msg(esp_http_client_handle_t http, const link_msg_t *msg)
 {
@@ -457,17 +479,18 @@ static bool post_msg(esp_http_client_handle_t http, const link_msg_t *msg)
     esp_err_t err = esp_http_client_perform(http);
     if (err != ESP_OK) {
         DBG_LOGW(TAG, "POST %s failed: %s", msg->payload, esp_err_to_name(err));
-        esp_http_client_close(http);
-        s_server_ok = false;
+        transport_failed(http, "post");
         return false;
     }
     int status = esp_http_client_get_status_code(http);
     if (status < 200 || status >= 300) {
         DBG_LOGW(TAG, "POST %s -> HTTP %d", msg->payload, status);
+        s_post_fails = 0; /* the server answered: the connection is fine, the message is not */
         s_server_ok = false;
         return false;
     }
     DBG_LOGD(TAG, "POST %s -> %d", msg->payload, status);
+    s_post_fails = 0;
     s_server_ok = true;
     return true;
 }
@@ -484,9 +507,6 @@ static void probe_server(esp_http_client_handle_t http)
     int status = err == ESP_OK ? esp_http_client_get_status_code(http) : 0;
     esp_http_client_set_method(http, HTTP_METHOD_POST);
     esp_http_client_set_header(http, "Content-Type", "application/json");
-    if (err != ESP_OK) {
-        esp_http_client_close(http);
-    }
     bool ok = err == ESP_OK && status > 0 && status < 500;
     if (ok != s_server_ok) {
         if (ok) {
@@ -495,6 +515,11 @@ static void probe_server(esp_http_client_handle_t http)
             ESP_LOGW(TAG, "server unreachable: %s, HTTP %d", esp_err_to_name(err), status);
         }
     }
+    if (err != ESP_OK) {
+        transport_failed(http, "probe");
+        return; /* transport_failed already cleared s_server_ok */
+    }
+    s_post_fails = 0; /* the server answered, whatever the status */
     s_server_ok = ok;
 }
 
@@ -524,6 +549,12 @@ static esp_http_client_handle_t http_open(eth_uplink_iface_t iface)
         .crt_bundle_attach = esp_crt_bundle_attach,
         .if_name = &ifr, /* copied by the client */
         .addr_type = HTTP_ADDR_TYPE_INET,
+#if CONFIG_ESP_TLS_CLIENT_SESSION_TICKETS
+        /* Keep the TLS session across reconnects: the client stores the ticket after the first
+         * handshake and resumes with it, skipping the ~2 s ECC key exchange. Ignored for http://
+         * URLs and by servers that do not offer a ticket, which then fall back to a full handshake. */
+        .save_client_session = true,
+#endif
     };
     esp_http_client_handle_t http = esp_http_client_init(&http_cfg);
     if (http) {
@@ -548,6 +579,7 @@ static void uplink_task(void *arg)
                 esp_http_client_cleanup(http);
                 http = NULL;
             }
+            s_post_fails = 0;
             s_server_ok = false;
             xEventGroupClearBits(s_events, BIT_NET_CHANGE);
             vTaskDelay(pdMS_TO_TICKS(500));
@@ -558,6 +590,7 @@ static void uplink_task(void *arg)
                 esp_http_client_cleanup(http);
                 http = NULL;
             }
+            s_post_fails = 0; /* a fresh client starts with a clean slate */
             EventBits_t bits = live_bits();
             if ((bits & BIT_ANY_IP) == 0) {
                 continue;
