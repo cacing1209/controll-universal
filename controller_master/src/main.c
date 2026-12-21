@@ -3,23 +3,29 @@
 #include "freertos/task.h"
 #include "freertos/queue.h"
 #include "driver/gpio.h"
+#include "esp_app_desc.h"
 #include "esp_check.h"
+#include "esp_chip_info.h"
 #include "esp_err.h"
 #include "esp_log.h"
+#include "esp_mac.h"
 #include "sdkconfig.h"
 
+#include "controller_log.h"
 #include "eth_uplink.h"
 #include "link_proto.h"
 #include "spi_link_slave.h"
 #include "web_config.h"
 
-#define DEBUG_SYS 1
 #define PING_PONG 0
 #define PING_PERIOD_MS 2000
 
-/* 0 = LED dimatikan total (IO12 = MTDI, pin strapping tegangan flash; lihat revisi.txt).
- * Kembalikan ke 1 setelah LED biru dipindah ke IO5/IO17 atau dibalik jadi active high. */
-#define LED_STATUS 0
+#define TAG_BOARD "board"
+
+/* 1 = task LED status jalan. IO12 = MTDI (strapping tegangan flash): level pin saat reset
+ * ditentukan wiring (3V3 -> LED -> 330R -> IO12), bukan firmware, jadi wiring active low
+ * di README tetap syarat. Lihat revisi.txt kalau LED biru dipindah ke IO5/IO17. */
+#define LED_STATUS 1
 
 #define INTERVAL_LED_FLIPFLOP 250
 #define LED_RED_GPIO 2
@@ -47,11 +53,11 @@ static void led_task(void *arg)
 #endif
         bool server_ok = eth_uplink_server_ok();
         if (server_ok != last_red) {
-            ESP_LOGI("led", "merah %s", server_ok ? "nyala (server ok)" : "kedip (server putus)");
+            DBG_LOGI("led", "merah %s", server_ok ? "nyala (server ok)" : "kedip (server putus)");
             last_red = server_ok;
         }
         if (slave_ok != last_blue) {
-            ESP_LOGI("led", "biru %s", slave_ok ? "nyala (slave ok)" : "kedip (slave putus)");
+            DBG_LOGI("led", "biru %s", slave_ok ? "nyala (slave ok)" : "kedip (slave putus)");
             last_blue = slave_ok;
         }
         led_write(LED_RED_GPIO, server_ok || phase);
@@ -84,14 +90,52 @@ static void ping_task(void *arg)
         msg.len = (uint16_t)snprintf(msg.payload, sizeof(msg.payload), "{\"sensor\":\"ping\",\"value\":%ld,\"session\":0}", n);
         /* Only the sender side: the pong is "eth_uplink: POST {...ping...} -> 200". */
         if (xQueueSend(q, &msg, 0) == pdTRUE) {
-            ESP_LOGI("ping", "ping %ld (%u menunggu kirim)", n, (unsigned)uxQueueMessagesWaiting(q));
+            DBG_LOGI("ping", "ping %ld (%u menunggu kirim)", n, (unsigned)uxQueueMessagesWaiting(q));
         } else {
-            ESP_LOGW("ping", "ping %ld dropped: queue full (server not answering)", n);
+            DBG_LOGW("ping", "ping %ld dropped: queue full (server not answering)", n);
         }
         vTaskDelay(pdMS_TO_TICKS(PING_PERIOD_MS));
     }
 }
 #endif
+
+/*
+ * Board identity, always on the serial port: it is the one line that says which firmware is
+ * running on the board in front of you.
+ */
+static void log_board(void)
+{
+    esp_chip_info_t chip;
+    esp_chip_info(&chip);
+    uint8_t mac[6] = {0};
+    esp_read_mac(mac, ESP_MAC_ETH);
+    const esp_app_desc_t *app = esp_app_get_description();
+    ESP_LOGI(TAG_BOARD, "controller %s (%s %s) esp32 rev%d.%d %d core, eth mac %02X:%02X:%02X:%02X:%02X:%02X",
+             app->version, app->date, app->time, chip.revision / 100, chip.revision % 100, chip.cores, mac[0],
+             mac[1], mac[2], mac[3], mac[4], mac[5]);
+}
+
+/*
+ * Quiet build: the ESP-IDF subsystems log from prebuilt libraries, so the preprocessor cannot
+ * reach them; drop them to WARN at runtime instead. Our own components are already stripped by
+ * DBG_LOG*, so only the commissioning lines survive.
+ */
+static void log_setup(void)
+{
+#if CONFIG_CONTROLLER_DEBUG_SERIAL
+    esp_log_level_set("eth_uplink", ESP_LOG_DEBUG);
+    esp_log_level_set("spi_link_slave", ESP_LOG_DEBUG);
+#else
+    static const char *const noisy[] = {"wifi",      "wifi_init", "phy_init",   "esp_netif_handlers",
+                                        "esp_eth",   "spi_flash", "heap_init",  "main_task",
+                                        "cpu_start", "boot",      "esp_image",  "HTTP_CLIENT",
+                                        "esp-tls",   "transport_base", "httpd", "httpd_uri",
+                                        "httpd_txrx", "httpd_parse", "esp_eth.netif.netif_glue"};
+    for (size_t i = 0; i < sizeof(noisy) / sizeof(noisy[0]); i++) {
+        esp_log_level_set(noisy[i], ESP_LOG_WARN);
+    }
+#endif
+}
 
 /*
  * Core 0: EMAC rx task, WiFi, lwIP, HTTP uplink task, web config server (app_main runs on core 0, so the
@@ -100,12 +144,8 @@ static void ping_task(void *arg)
  */
 void app_main(void)
 {
-#if DEBUG_SYS || PING_PONG
-    esp_log_level_set("eth_uplink", ESP_LOG_DEBUG);
-#endif
-#if DEBUG_SYS
-    esp_log_level_set("spi_link_slave", ESP_LOG_DEBUG);
-#endif
+    log_setup();
+    log_board();
 
 #if LED_STATUS
     ESP_ERROR_CHECK(led_start());

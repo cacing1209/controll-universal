@@ -8,6 +8,7 @@
 #include "esp_attr.h"
 #include "esp_check.h"
 #include "esp_log.h"
+#include "controller_log.h"
 #include "link_proto.h"
 
 static const char *TAG = "spi_link_slave";
@@ -46,12 +47,12 @@ static void slave_task(void *arg)
         };
         esp_err_t err = spi_slave_transmit(s_cfg.host, &t, portMAX_DELAY);
         if (err != ESP_OK) {
-            ESP_LOGE(TAG, "spi_slave_transmit: %s", esp_err_to_name(err));
+            DBG_LOGE(TAG, "spi_slave_transmit: %s", esp_err_to_name(err));
             vTaskDelay(1);
             continue;
         }
         if (t.trans_len < LINK_FRAME_SIZE * 8) {
-            ESP_LOGW(TAG, "short transfer: %u bits", (unsigned)t.trans_len);
+            DBG_LOGW(TAG, "short transfer: %u bits", (unsigned)t.trans_len);
             link_encode_reply(s_tx, 0, LINK_STATUS_BAD_FRAME);
             continue;
         }
@@ -77,12 +78,12 @@ static void slave_task(void *arg)
             status = LINK_STATUS_OK;
             have_last = true;
             last_ok_seq = seq;
-            ESP_LOGD(TAG, "rx seq=%u %s", seq, msg.payload);
+            DBG_LOGD(TAG, "rx seq=%u %s", seq, msg.payload);
         } else {
             status = LINK_STATUS_BUSY;
         }
         if (status != LINK_STATUS_OK) {
-            ESP_LOGW(TAG, "seq=%u rejected, status=%d (%s)", seq, status, esp_err_to_name(err));
+            DBG_LOGW(TAG, "seq=%u rejected, status=%d (%s)", seq, status, esp_err_to_name(err));
         }
         link_encode_reply(s_tx, seq, status);
     }
@@ -144,7 +145,7 @@ esp_err_t spi_link_slave_start(const spi_link_slave_config_t *cfg)
         ESP_LOGE(TAG, "task create failed");
         goto fail;
     }
-    ESP_LOGI(TAG, "listening on host %d (mosi=%d miso=%d sclk=%d cs=%d ready=%d) core %d", cfg->host,
+    DBG_LOGI(TAG, "listening on host %d (mosi=%d miso=%d sclk=%d cs=%d ready=%d) core %d", cfg->host,
              cfg->gpio_mosi, cfg->gpio_miso, cfg->gpio_sclk, cfg->gpio_cs, cfg->gpio_ready, cfg->core_id);
     return ESP_OK;
 

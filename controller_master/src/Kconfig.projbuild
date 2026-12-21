@@ -1,5 +1,16 @@
 menu "Controller"
 
+    config CONTROLLER_DEBUG_SERIAL
+        bool "Verbose serial debug"
+        default y
+        help
+            y: full serial log, as during development (SPI frames, every POST,
+            WiFi retries, ESP-IDF subsystem chatter).
+
+            n: the DBG_LOG* calls are removed by the preprocessor and the noisy
+            ESP-IDF tags are silenced, leaving only what is needed to commission
+            a board: firmware/board banner, WiFi, server URL and LAN link.
+
     config CONTROLLER_SERVER_URL
         string "Server URL for HTTP POST"
         default "http://192.168.1.10:8080/api/messages"

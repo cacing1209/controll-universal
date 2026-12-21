@@ -19,6 +19,7 @@
 #include "esp_wifi.h"
 #include "nvs.h"
 #include "nvs_flash.h"
+#include "controller_log.h"
 #include "link_proto.h"
 
 #if !CONFIG_ETH_USE_ESP32_EMAC
@@ -110,7 +111,7 @@ static void sta_connect(void)
     s_wifi_state = ETH_UPLINK_WIFI_CONNECTING;
     esp_err_t err = esp_wifi_connect();
     if (err != ESP_OK) {
-        ESP_LOGD(TAG, "wifi connect: %s", esp_err_to_name(err));
+        DBG_LOGD(TAG, "wifi connect: %s", esp_err_to_name(err));
     }
 }
 
@@ -264,7 +265,7 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
         if (was_connected) {
             ESP_LOGW(TAG, "wifi disconnected (reason %d), reconnecting", ev->reason);
         } else {
-            ESP_LOGD(TAG, "wifi connect to %s failed (reason %d), retry in %" PRIu32 " ms", s_ssid, ev->reason,
+            DBG_LOGD(TAG, "wifi connect to %s failed (reason %d), retry in %" PRIu32 " ms", s_ssid, ev->reason,
                      s_reconnect_ms);
         }
         schedule_reconnect();
@@ -272,13 +273,13 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
     }
     case WIFI_EVENT_AP_STACONNECTED:
         s_ap_clients++;
-        ESP_LOGI(TAG, "setup AP: client joined (%d)", s_ap_clients);
+        DBG_LOGI(TAG, "setup AP: client joined (%d)", s_ap_clients);
         break;
     case WIFI_EVENT_AP_STADISCONNECTED:
         if (s_ap_clients > 0) {
             s_ap_clients--;
         }
-        ESP_LOGI(TAG, "setup AP: client left (%d)", s_ap_clients);
+        DBG_LOGI(TAG, "setup AP: client left (%d)", s_ap_clients);
         break;
     default:
         break;
@@ -436,18 +437,18 @@ static bool post_msg(esp_http_client_handle_t http, const link_msg_t *msg)
     esp_http_client_set_post_field(http, msg->payload, msg->len);
     esp_err_t err = esp_http_client_perform(http);
     if (err != ESP_OK) {
-        ESP_LOGW(TAG, "POST %s failed: %s", msg->payload, esp_err_to_name(err));
+        DBG_LOGW(TAG, "POST %s failed: %s", msg->payload, esp_err_to_name(err));
         esp_http_client_close(http);
         s_server_ok = false;
         return false;
     }
     int status = esp_http_client_get_status_code(http);
     if (status < 200 || status >= 300) {
-        ESP_LOGW(TAG, "POST %s -> HTTP %d", msg->payload, status);
+        DBG_LOGW(TAG, "POST %s -> HTTP %d", msg->payload, status);
         s_server_ok = false;
         return false;
     }
-    ESP_LOGD(TAG, "POST %s -> %d", msg->payload, status);
+    DBG_LOGD(TAG, "POST %s -> %d", msg->payload, status);
     s_server_ok = true;
     return true;
 }
@@ -646,7 +647,7 @@ esp_err_t eth_uplink_wifi_scan(eth_uplink_ap_t *out, uint16_t *count)
     }
     xSemaphoreGive(s_api_lock);
     if (err != ESP_OK) {
-        ESP_LOGW(TAG, "wifi scan: %s", esp_err_to_name(err));
+        DBG_LOGW(TAG, "wifi scan: %s", esp_err_to_name(err));
     }
     return err;
 }
