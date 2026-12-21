@@ -1,6 +1,6 @@
 # Controller: SPI → Ethernet/WiFi gateway (WT32-ETH01)
 
-Versi firmware: **v0.1.0** (`version.txt`). Nilai ini masuk ke app descriptor ESP-IDF saat build dan ditampilkan di halaman web (judul dan baris **Firmware**), bersama tanggal build dan versi ESP-IDF. Untuk rilis baru: ubah `version.txt`, commit, lalu `git tag vX.Y.Z` dengan angka yang sama.
+Versi firmware: **v0.2.0** (`version.txt`). Nilai ini masuk ke app descriptor ESP-IDF saat build dan ditampilkan di halaman web (judul dan baris **Firmware**), bersama tanggal build dan versi ESP-IDF. Untuk rilis baru: ubah `version.txt`, commit, lalu `git tag vX.Y.Z` dengan angka yang sama.
 
 Controller ini menerima pesan dari device ESP lewat SPI, lalu meneruskannya ke server sebagai HTTP POST melalui Ethernet, dengan WiFi sebagai cadangan (opsional).
 
@@ -111,7 +111,7 @@ Contoh keluaran:
 ```
 scanning 254 host(s) on port 1080 ...
   1 controller(s) on 2 address(es)
-  controller  fw v0.1.0  server ok  queued 0
+  controller  fw v0.2.0  server ok  queued 0
       eth   http://93.144.178.11:1080/
       wifi  http://93.144.178.8:1080/
   port open, not a controller  93.144.178.1:1080
