@@ -1,6 +1,0 @@
-singkatan payload:
-
-b button:u(up),l(left),r(right),d(down),a(for button momentary),b(for button momentary),c(for button momentary),e(for button momentary)
-v value:1|0 (boolean)
-m Macaddres:mac (macAddress)
-t type:a|d (type digital or analog)

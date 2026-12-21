@@ -1,0 +1,52 @@
+{
+  "endpoint": {
+    "path": "/api/controller/message",
+    "method": "POST",
+    "content_type": "application/json",
+    "producer": "controller_slave_arduino (SPI) -> controller_master (HTTP)",
+    "body": "one JSON object per button edge, forwarded unchanged by the controller",
+    "success": "2xx; the controller retries with backoff on anything else"
+  },
+  "payload": {
+    "b": {
+      "name": "button",
+      "type": "string",
+      "values": {
+        "u": "up",
+        "d": "down",
+        "l": "left",
+        "r": "right",
+        "a": "momentary button",
+        "b": "momentary button (reserved, no pin assigned yet)",
+        "c": "momentary button (reserved, no pin assigned yet)",
+        "e": "momentary button (reserved, no pin assigned yet)"
+      }
+    },
+    "v": {
+      "name": "value",
+      "type": "number",
+      "values": { "1": "pressed", "0": "released" },
+      "note": "digital only ever sends 0 or 1; booleans are rejected by the server"
+    },
+    "m": {
+      "name": "macAddress",
+      "type": "string",
+      "format": "AA:BB:CC:DD:EE:FF",
+      "note": "WiFi STA MAC of the slave; identifies the device, there is no session field"
+    },
+    "t": {
+      "name": "type",
+      "type": "string",
+      "values": { "d": "digital", "a": "analog" }
+    }
+  },
+  "example": { "b": "u", "v": 1, "m": "AA:BB:CC:DD:EE:FF", "t": "d" },
+  "pins": {
+    "u": 25,
+    "d": 26,
+    "l": 27,
+    "r": 13,
+    "a": 32,
+    "note": "switch to GND, internal pull-up; see src/main.cpp"
+  }
+}

@@ -2,6 +2,8 @@
 
 Versi Arduino dari `../controller_slave` (ESP-IDF). Perilaku, pin, payload JSON, dan protokol SPI sama persis; lihat `../controller_slave/README.md` untuk detail payload dan wiring.
 
+Kontrak endpoint dan arti tiap field payload ada di [`endpoint.json`](endpoint.json) (sebelumnya catatan `b buttonu,l,r,d,a,b,c,e.txt`).
+
 ## Perbedaan dengan versi ESP-IDF
 
 | | `controller_slave` (ESP-IDF) | `controller_slave_arduino` |
