@@ -5,10 +5,12 @@
 
 Endpoint: POST /api/controller/message  body: any JSON object built by the device. Button payloads from
 controller_slave are decoded and tracked per slave:
-    {"b":"u","v":1,"m":"AA:BB:CC:DD:EE:FF","t":"d"}
+    {"b":"u","v":1,"m":"AA:BB:CC:DD:EE:FF","t":"d","ts":12345}
     b: u/d/l/r joystick, a/b/c/e momentary button   v: 1 pressed, 0 released
     m: slave MAC                                   t: d digital, a analog
-Other objects (e.g. the controller's {"sensor":"ping",...}) are logged unchanged.
+    ts: slave millis() when the event happened (optional), used to report transit delay
+Delay is relative: ts has an unknown offset from this clock, so each message is reported as how much
+slower it was than the fastest message ever seen from that slave ("+37ms"). GET / shows p50/p90/p99/max.
 Every accepted message is printed and appended to messages.jsonl. Devices are tracked by identity (slave MAC
 from "m", otherwise the controller's IP) and ONLINE/OFFLINE transitions are printed as they happen.
 GET / shows the online devices, the current button state per slave, and the last messages.
@@ -45,6 +47,39 @@ def parse_button(msg):
     if t == "d" and v not in (0, 1):
         return None
     return m, BUTTONS[b], v, TYPES[t]
+
+
+# Per-slave transit tracking. The slave's "ts" is its own millis() with an unknown offset from this
+# clock, so the raw difference is meaningless on its own; the smallest difference ever seen for a
+# slave is the fastest message observed, and every other message is reported relative to it. That
+# baseline cancels the offset and leaves the extra delay the chain added, which is what a game feels.
+transit = {}  # mac -> {"base": float ms, "samples": deque of extra-delay ms}
+
+
+def track_delay(mac, ts, arrived):
+    """Returns extra delay in ms over the fastest message seen from this slave, or None."""
+    if not isinstance(ts, (int, float)) or isinstance(ts, bool):
+        return None
+    diff = arrived * 1000.0 - float(ts)  # both in ms, offset is constant per slave
+    rec = transit.setdefault(mac, {"base": diff, "samples": deque(maxlen=200)})
+    if diff < rec["base"]:
+        rec["base"] = diff  # a faster message: the baseline can only shrink
+    extra = diff - rec["base"]
+    rec["samples"].append(extra)
+    return extra
+
+
+def delay_stats():
+    """Per-slave extra delay over its fastest message: p50/p90/p99/max in ms, caller holds the lock."""
+    out = {}
+    for mac, rec in transit.items():
+        s = sorted(rec["samples"])
+        if not s:
+            continue
+        def pct(p):
+            return round(s[min(len(s) - 1, int(len(s) * p))], 1)
+        out[mac] = {"n": len(s), "p50": pct(0.50), "p90": pct(0.90), "p99": pct(0.99), "max": round(s[-1], 1)}
+    return out
 
 
 def stamp():
@@ -101,14 +136,19 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(msg, dict):
             return self.reply(400, b"need a JSON object")
 
+        arrived = time.time()
         entry = {"time": stamp(), "from": self.client_address[0], "msg": msg}
         button = parse_button(msg)
         now = time.monotonic()
+        delay = None
         with lock:
             recent.appendleft(entry)
             if button:
                 mac, name, value, _ = button
                 buttons.setdefault(mac, {})[name] = value
+                delay = track_delay(mac, msg.get("ts"), arrived)
+                if delay is not None:
+                    entry["delay_ms"] = round(delay, 1)
             dev, came_online = mark_seen(entry["from"], button, now)
             dev_id, dev_kind, dev_msgs = dev["id"], dev["kind"], dev["messages"]
             with open(LOG_FILE, "a", encoding="utf-8") as f:
@@ -121,6 +161,8 @@ class Handler(BaseHTTPRequestHandler):
         if button:
             mac, name, value, kind = button
             line += f"  -> {mac} {name}={value} ({kind})"
+            if delay is not None:
+                line += f"  +{delay:.0f}ms"
         print(line)
         self.reply(200, b'{"ok":true}', "application/json")
 
@@ -140,7 +182,8 @@ class Handler(BaseHTTPRequestHandler):
             devs = [{k: v for k, v in d.items() if k != "seen_mono"} | {"silent_s": round(now - d["seen_mono"], 1)}
                     for d in sorted(devices.values(), key=lambda d: (not d["online"], d["id"]))]
             body = json.dumps({"devices": devs, "online": sum(d["online"] for d in devs),
-                               "buttons": buttons, "recent": list(recent)}, indent=2).encode()
+                               "buttons": buttons, "delay": delay_stats(), "recent": list(recent)},
+                              indent=2).encode()
         self.reply(200, body, "application/json")
 
     def log_message(self, fmt, *args):
