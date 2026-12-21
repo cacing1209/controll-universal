@@ -22,7 +22,7 @@
 /* 1 = AUTOTEST: tombol disimulasikan di firmware, tidak ada pin yang dibaca.
  * Semua kode di endpoint.json (u/d/l/r/a/b/c/e) dikirim bergantian tekan-lepas,
  * lewat jalur kirim yang sama persis dengan tombol asli. Setel 0 untuk pakai pin. */
-#define AUTOTEST 1
+#define AUTOTEST 0
 #define AUTOTEST_STEP_MS 400 /* jeda antar event; 1 tombol = 2 event (tekan, lepas) */
 
 #define POLL_MS 5
