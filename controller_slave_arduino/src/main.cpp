@@ -19,11 +19,11 @@
 #define PIN_RIGHT 13
 #define PIN_PRESSED 32
 
-/* 1 = AUTOTEST: tombol disimulasikan di firmware, tidak ada pin yang dibaca.
- * Semua kode di endpoint.json (u/d/l/r/a/b/c/e) dikirim bergantian tekan-lepas,
- * lewat jalur kirim yang sama persis dengan tombol asli. Setel 0 untuk pakai pin. */
-#define AUTOTEST 0
-#define AUTOTEST_STEP_MS 400 /* jeda antar event; 1 tombol = 2 event (tekan, lepas) */
+/* 1 = AUTOTEST: hanya 1 input analog (PIN_ANALOG) dibaca dan dikirim terus-menerus (t="a").
+ * Tombol digital tidak dibaca dan tidak disimulasikan. Setel 0 untuk pakai pin tombol. */
+#define AUTOTEST 1
+#define PIN_ANALOG 34        /* ADC1_CH6, input-only; ADC1 aman dipakai bersama WiFi */
+#define ANALOG_MS 50         /* periode kirim analog (20 Hz) */
 
 #define POLL_MS 5
 #define SEND_TIMEOUT_MS 200
@@ -49,13 +49,13 @@ static uint32_t last_tx_ms;
  * no clock, so ts is only comparable to itself: the server derives the delay from how much the
  * (arrival - ts) difference grows above its own minimum, which cancels the unknown clock offset.
  */
-static bool send_button(const char *code, bool on, const char *name)
+static bool send_event(const char *code, int value, const char *type)
 {
     JsonDocument doc;
     doc["b"] = code;
-    doc["v"] = on ? 1 : 0;
+    doc["v"] = value;
     doc["m"] = mac_str;
-    doc["t"] = "d";
+    doc["t"] = type;
     doc["ts"] = millis();
     char json[LINK_PAYLOAD_MAX + 1];
     size_t len = serializeJson(doc, json, sizeof(json));
@@ -63,45 +63,32 @@ static bool send_button(const char *code, bool on, const char *name)
     if (err == ESP_OK)
     {
         last_tx_ms = millis();
-        Serial.printf("game: %s=%d\n", name, on);
         return true;
     }
-    Serial.printf("game: send %s failed: %s\n", name, esp_err_to_name(err));
+    Serial.printf("game: send %s failed: %s\n", code, esp_err_to_name(err));
     return false;
+}
+
+static bool send_button(const char *code, bool on, const char *name)
+{
+    if (!send_event(code, on ? 1 : 0, "d"))
+        return false;
+    Serial.printf("game: %s=%d\n", name, on);
+    return true;
 }
 
 #if AUTOTEST
 
-/* Every code the server accepts, including b/c/e which have no pin on this board. */
-static const char *const test_codes[8] = {"u", "d", "l", "r", "a", "b", "c", "e"};
-static const char *const test_names[8] = {"up", "down", "left", "right", "a", "b", "c", "e"};
-
-/* One event per call: press, then release, then the next code. Never blocks the loop. */
-static void autotest_step()
+/* Realtime analog: raw 12-bit ADC (0..4095) of PIN_ANALOG every ANALOG_MS, t="a". Never blocks. */
+static void analog_step()
 {
-    static int idx;      /* which code */
-    static bool on;      /* false = next event is a press */
     static uint32_t next_ms;
-    static uint32_t round_n = 1;
-
     if ((int32_t)(millis() - next_ms) < 0)
         return;
-
-    if (send_button(test_codes[idx], !on, test_names[idx]))
-    {
-        on = !on;
-        if (!on) /* released: move to the next code */
-        {
-            idx = (idx + 1) % 8;
-            if (idx == 0)
-                Serial.printf("autotest: putaran %lu selesai\n", (unsigned long)round_n++);
-        }
-        next_ms = millis() + AUTOTEST_STEP_MS;
-    }
-    else
-    {
-        next_ms = millis() + AUTOTEST_STEP_MS; /* retry the same event next round */
-    }
+    next_ms = millis() + ANALOG_MS;
+    int adc = analogRead(PIN_ANALOG);
+    bool ok = send_event("a", adc, "a");
+    Serial.printf("adc GPIO%d=%d%s\n", PIN_ANALOG, adc, ok ? "" : " (send gagal)");
 }
 
 #else
@@ -124,7 +111,8 @@ void setup()
     Serial.begin(115200);
 
 #if AUTOTEST
-    Serial.printf("autotest: 8 kode tiap %d ms, tanpa baca pin\n", AUTOTEST_STEP_MS);
+    Serial.printf("autotest: analog GPIO%d tiap %d ms, tanpa tombol digital\n", PIN_ANALOG, ANALOG_MS);
+    pinMode(PIN_ANALOG, INPUT);
 #else
     init_p(&inputs[0], PIN_UP);
     init_p(&inputs[1], PIN_DOWN);
@@ -151,7 +139,7 @@ void setup()
 void loop()
 {
 #if AUTOTEST
-    autotest_step();
+    analog_step();
     if (millis() - last_tx_ms >= HEARTBEAT_MS)
     {
         spi_link_master_heartbeat(SEND_TIMEOUT_MS);
